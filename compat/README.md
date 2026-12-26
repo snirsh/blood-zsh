@@ -7,4 +7,4 @@ Rules:
 - Every workaround has a minimal repro test (`*repro*`) that documents the compiler bug.
 - Note the Blood version and, if known, the upstream issue, so the workaround can be deleted after an upgrade.
 
-Currently empty.
+Currently empty: M2 needed no workaround.

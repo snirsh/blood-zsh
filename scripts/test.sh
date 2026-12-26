@@ -1,37 +1,28 @@
 #!/bin/sh
-# scripts/test.sh: unit, PTY integration, security and edge tests.
+# scripts/test.sh: unit, FFI contract, PTY integration, security and edge tests.
 set -eu
 # shellcheck source=scripts/lib.sh
 . "$(dirname -- "$0")/lib.sh"
 cd "$ROOT"
 
-need_tool blood
-check_pins
+need_tool python3
+info "build"
+scripts/build.sh
+mkdir -p build/fault
 
-# Hermetic zsh: never touch the user's rc or history.
-TMPZDOTDIR=$(mktemp -d "${TMPDIR:-/tmp}/blood-zsh-test.XXXXXX")
-trap 'rm -rf "$TMPZDOTDIR"' EXIT INT TERM
-ZDOTDIR="$TMPZDOTDIR"
-export ZDOTDIR
-: > "$ZDOTDIR/.zsh_history"
+info "unit tests (Blood)"
+blood test
 
-info "unit tests (pure Blood core)"
-if [ -f blood/package.blood ]; then
-  blood test blood
-else
-  echo "no Blood package yet (M2)"
-fi
+info "FFI contract (real Blood library, no zsh)"
+clang -Wall -Wextra -Werror -arch arm64 -Iinclude tests/ffi/contract_test.c build/libblood_zsh.a \
+  -o build/contract_test
+build/contract_test
 
-info "PTY integration tests"
-found_pty=0
-for t in tests/pty/*; do
-  [ -x "$t" ] || continue
-  found_pty=1
-  "$t"
-done
-[ "$found_pty" = 1 ] || echo "no PTY tests yet (M2)"
-
-# Sanity: hermetic shell starts with the temporary ZDOTDIR.
-"$ZSH_BIN" -f -c 'print -r -- hermetic-ok' | grep -q hermetic-ok || fail "hermetic zsh failed"
+info "PTY tests (integration, reload, security, edge, fault injection)"
+clang -Wall -Wextra -Werror -arch arm64 -Iinclude -c tests/fault/trapping_blood.c \
+  -o build/fault/trapping_blood.o
+link_module build/fault/trapping_blood.o build/fault/blood_zsh.so
+# Each test makes its own HOME and ZDOTDIR, so none can reach the user's files.
+ZSH_BIN="$ZSH_BIN" tests/pty/zle_test.py
 
 echo "test: OK"

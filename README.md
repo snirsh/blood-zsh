@@ -26,6 +26,16 @@ scripts/test.sh
 scripts/bench.sh
 ```
 
+To try the module in a throwaway shell, build it and source the glue:
+
+```sh
+scripts/build.sh
+zsh -f                      # then, inside it:
+source zsh/blood-zsh.zsh    # type something; `blood-zsh-unload` stops it
+```
+
+M2 only proves the plumbing: it shows a ` [blood LEN:HASH]` marker after the buffer and underlines the first word.
+
 Pinned versions live in [`toolchain/versions.env`](toolchain/versions.env).
 
 ## Milestone status
@@ -33,6 +43,6 @@ Pinned versions live in [`toolchain/versions.env`](toolchain/versions.env).
 | Milestone | Status |
 | --- | --- |
 | M1 Scaffold: agent-first repo, pins, scripts, CI skeleton | done |
-| M2 Minimal `zmodload` module reading/writing the ZLE buffer | in progress |
+| M2 Minimal `zmodload` module reading/writing the ZLE buffer | done |
 | M3 Autosuggestions + PTY tests | planned |
 | M4 Syntax highlighting + PTY tests + benchmarks vs pure zsh | planned |

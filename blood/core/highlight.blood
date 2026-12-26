@@ -1,0 +1,26 @@
+namespace blood_zsh.core
+
+/// Appends one `START END STYLE` line per highlighted region, with offsets in ZLE characters.
+///
+/// Until M4 brings the real highlighter this underlines the first word.
+pub fn highlight(buffer: [u8], mut out: std.bytes.Bytes) {
+    let start: u64 = 0
+    while start < buffer.len() && std.bytes.is_space(buffer[start]) { start += 1 }
+    let end = start
+    let at = start
+    while at < buffer.len() && !std.bytes.is_space(buffer[at]) {
+        at += char_len(buffer, at)
+        end += 1
+    }
+    if end == start { return }
+    out.push_u64(start)
+    out.push_byte(' ')
+    out.push_u64(end)
+    out.push_str(" underline\n")
+}
+
+/// Bytes in the character at `at`. A malformed byte is one character: ZLE admits those only in
+/// single-byte locales, where every byte is one.
+priv fn char_len(buffer: [u8], at: u64) -> u64 {
+    try { std.bytes.decode_utf8_at(buffer, at)?.len } catch { std.Malformed { .. } => 1 }
+}

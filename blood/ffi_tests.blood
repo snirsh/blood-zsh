@@ -1,0 +1,17 @@
+namespace blood_zsh
+
+test "an export writes its result and its length" {
+    let out: [u8; 32] = [0; 32]
+    let written: u32 = 9
+    assert suggest(b"a", mut out, mut written) == OK
+    assert written == 19
+    assert std.bytes.to_str(out[0..19])? == " [blood 1:e40c292c]"
+}
+
+test "an export that lacks room writes nothing" {
+    let out: [u8; 18] = [7; 18]
+    let written: u32 = 9
+    assert suggest(b"a", mut out, mut written) == OUTPUT_TOO_SMALL
+    assert written == 0
+    assert out[0] == 7
+}

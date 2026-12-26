@@ -6,16 +6,17 @@ Agent guide for `blood-zsh`: a port of `zsh-autosuggestions` and `zsh-syntax-hig
 
 Both upstream plugins hook zsh's line editor (ZLE) in-process on every keystroke. An external CLI cannot do that, so this project ships a zsh module (`blood_zsh.so`) loaded with `zmodload`: a razor-thin C shim that speaks zsh's module ABI, linked against a Blood static library that does the real work.
 
-## Layout (target)
+## Layout
 
 - `shim/`: C shim (`zsh_shim.c`). Module entry points, zsh API calls, memory copies. No logic.
 - `blood/`: Blood package. A small FFI boundary layer plus the pure core.
+- `workspace.blood`: the Blood workspace (`blood`, `blood/core`).
 - `blood/core/`: pure Blood core. Zero zsh, FFI, or filesystem imports. Unit-testable with `blood test` without `zmodload`.
 - `zsh/`: the ~20-line ZLE widget wrapper that calls the module's builtins.
 - `include/`: generated `blood_zsh.h` (build output, gitignored).
 - `compat/`: quarantined Blood v0.0.23 compiler workarounds, each with a minimal repro test.
 - `tests/`: unit, PTY integration, security, edge tests. `bench/`: fixtures and benchmark harness.
-- `scripts/`: `check.sh`, `test.sh`, `bench.sh`. `toolchain/versions.env`: pinned versions.
+- `scripts/`: `check.sh`, `test.sh`, `bench.sh`, plus `build.sh` (builds `build/blood_zsh.so`) and `zsh-headers.sh` (generates and caches zsh's headers). `toolchain/versions.env`: pinned versions.
 
 ## Invariants (judgment calls live here; enforceable rules live in scripts/check.sh)
 
@@ -47,6 +48,6 @@ scripts/bench.sh   # p50/p95/p99 keystroke latency vs pure-zsh plugins on fixed 
 ## Roadmap
 
 - **M1 Scaffold** (done): agent-first repo, pins, scripts, CI skeleton, docs.
-- **M2 Minimal module**: Blood staticlib + C shim loads in zsh via `zmodload`, reads and writes the live ZLE buffer; PTY test proves it; `zmodload -u` + reload is idempotent.
+- **M2 Minimal module** (done): Blood staticlib + C shim loads in zsh via `zmodload`, reads and writes the live ZLE buffer; PTY test proves it; `zmodload -u` + reload is idempotent.
 - **M3 Autosuggestions**: history-prefix suggestions rendered via `POSTDISPLAY`, PTY-tested, passive-only security test.
 - **M4 Syntax highlighting**: highlighting via `region_highlight`, PTY-tested, benchmarks vs pure-zsh plugins.

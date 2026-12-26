@@ -1,0 +1,29 @@
+/// The C boundary. Each export borrows `buffer` for the call only, writes at most `out.len()` bytes
+/// into the caller's `out`, and keeps no pointer. No export calls back into C.
+namespace blood_zsh
+
+/// A trapped call returns 0 to C, so 0 never means success. `shim/zsh_shim.c` checks for `OK`.
+pub const OK: i32 = 1
+pub const OUTPUT_TOO_SMALL: i32 = 2
+
+@export("blood_zsh_suggest")
+pub fn suggest(buffer: [u8], mut out: [u8], mut written: u32) -> i32 {
+    let text = std.bytes.Bytes.new()
+    blood_zsh.core.suggest(buffer, mut text)
+    deliver(text, mut out, mut written)
+}
+
+@export("blood_zsh_highlight")
+pub fn highlight(buffer: [u8], mut out: [u8], mut written: u32) -> i32 {
+    let regions = std.bytes.Bytes.new()
+    blood_zsh.core.highlight(buffer, mut regions)
+    deliver(regions, mut out, mut written)
+}
+
+/// Copies all of `result` or none of it.
+priv fn deliver(result: std.bytes.Bytes, mut out: [u8], mut written: u32) -> i32 {
+    written = 0
+    if result.len() > out.len() { return OUTPUT_TOO_SMALL }
+    written = std.slice.copy_bytes(mut out, result.view_of()).to_u32()
+    OK
+}

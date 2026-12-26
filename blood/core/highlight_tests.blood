@@ -1,0 +1,27 @@
+namespace blood_zsh.core
+
+priv fn highlighted(buffer: [u8]) -> str fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    highlight(buffer, mut out)
+    out.to_str()?
+}
+
+test "highlight finds no region without a word" {
+    assert highlighted(b"")? == ""
+    assert highlighted(b" \t\n")? == ""
+}
+
+test "highlight underlines the first word" {
+    assert highlighted(b"echo hi")? == "0 4 underline\n"
+    assert highlighted(b"  ls")? == "2 4 underline\n"
+}
+
+test "highlight counts characters, not bytes" {
+    assert highlighted(b"h\xc3\xa9\xf0\x9f\xa9\xb8 x")? == "0 3 underline\n"
+}
+
+test "highlight counts each malformed or NUL byte as one character" {
+    assert highlighted(b"a\xffb")? == "0 3 underline\n"
+    assert highlighted(b"\xe2\x82 x")? == "0 2 underline\n"
+    assert highlighted(b"a\x00b c")? == "0 3 underline\n"
+}

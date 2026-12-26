@@ -1,0 +1,22 @@
+namespace blood_zsh.core
+
+priv fn suggested(buffer: [u8]) -> str fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    suggest(buffer, mut out)
+    out.to_str()?
+}
+
+test "suggest shows nothing for an empty buffer" {
+    assert suggested(b"")? == ""
+}
+
+test "suggest writes the byte length and the published FNV-1a value" {
+    assert suggested(b"a")? == " [blood 1:e40c292c]"
+    assert suggested(b"foobar")? == " [blood 6:bf9cf968]"
+}
+
+test "suggest covers NUL and non-UTF-8 bytes" {
+    assert suggested(b"\x00")? == " [blood 1:050c5d1f]"
+    assert suggested(b"a\x00b")? != suggested(b"a\x00c")?
+    assert suggested(b"\xff")? != suggested(b"\xfe")?
+}

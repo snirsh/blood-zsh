@@ -1,0 +1,14 @@
+namespace blood_zsh.core
+
+/// Appends the text to show after the cursor line; nothing for an empty buffer.
+///
+/// Until M3 brings history suggestions this is a marker, ` [blood LEN:FNV1A]`. It depends on every
+/// byte of the buffer, so a test can tell that the whole live buffer arrived intact.
+pub fn suggest(buffer: [u8], mut out: std.bytes.Bytes) {
+    if buffer.len() == 0 { return }
+    out.push_str(" [blood ")
+    out.push_u64(buffer.len())
+    out.push_byte(':')
+    out.push_hex(std.hash.fnv1a32(buffer).to_u64(), 8, .Lower)
+    out.push_byte(']')
+}
