@@ -19,7 +19,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Read pinned versions
-        run: cat toolchain/versions.env >> "$GITHUB_ENV"
+        run: grep -E '^[A-Z_]+=' toolchain/versions.env >> "$GITHUB_ENV"
 
       - name: Install Blood (pinned)
         env:
