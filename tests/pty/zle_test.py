@@ -1465,9 +1465,11 @@ def test_does_not_leak():
         def resident():
             return int(subprocess.check_output(["ps", "-o", "rss=", "-p", str(shell.pid)]))
         shell.widget(f"repeat 2000 {command}")
-        before = resident()
-        shell.widget(f"repeat {times} {command}")
-        return resident() - before
+        sizes = [resident()]
+        for _ in range(2):  # a leak grows every time, unlike the memory that zsh once takes and keeps
+            shell.widget(f"repeat {times} {command}")
+            sizes.append(resident())
+        return min(sizes[1] - sizes[0], sizes[2] - sizes[1])
 
     # Losing one 16-byte block per call would cost about 780 KiB for the builtins, 160 for the redraw.
     checks = (("blood_suggest", 50000, 300), ("blood_highlight", 50000, 300), ("_blood-zsh-redraw", 10000, 80))
