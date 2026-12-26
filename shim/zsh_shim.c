@@ -1,6 +1,7 @@
 /*
  * zsh module ABI on one side, the Blood exports on the other. This file only
- * marshals bytes; every decision about their content belongs in blood/core.
+ * marshals bytes; decisions about their content belong in blood/core. The one
+ * exception is the user's ignore pattern, which needs zsh's own matcher.
  */
 #define IMPORTING_MODULE_zshQsmain 1
 #include "zsh.mdh"
@@ -10,30 +11,43 @@
 /* Builtin exit statuses. */
 enum {
     SHOWN = 0,
-    BLOOD_FAILED = 1, /* Blood trapped or refused: our display state was cleared */
+    FAILED = 1,       /* Blood trapped or refused, or ^C: the display state was cleared */
     NOT_IN_WIDGET = 2 /* no writable ZLE state here: nothing was touched */
 };
 
-/* blood/ffi.blood's OK. A trapped call returns 0. */
-#define BLOOD_OK 1
+/* The statuses of blood/ffi.blood that the shim acts on. */
+enum {
+    BLOOD_TRAPPED = 0,
+    BLOOD_OK = 1,
+    BLOOD_NO_MATCH = 3
+};
 
-/* The longest result a Blood export may write. */
+/* The longest result that blood_zsh_highlight may write. */
 #define SCRATCH_SIZE 4096
+
+/* Blood gets the history in pages of about this size, so an early match costs little. */
+#define PAGE_SIZE 16384
+
+/*
+ * With an ignore pattern, entries of more characters than this count as ignored.
+ * zsh's matcher recurses for each repetition in a pattern such as `?(#c50,)`, and
+ * for each group around it. It overflows the stack at about 20000 characters for
+ * that pattern, and at 3600 for one with five nested alternatives.
+ */
+#define MATCH_LIMIT 1024
 
 /* Marks the region_highlight entries that belong to this module. */
 #define MEMO " memo=blood-zsh"
 
-/* POSTDISPLAY as zsh reported it after our last write. Any other text there is not ours. */
-static char *shown;
-
-typedef int32_t (*blood_export)(const uint8_t *, size_t, uint8_t *, size_t, uint32_t *);
+/* The glue's array, if the glue is loaded, that tells which text in POSTDISPLAY is not another plugin's. */
+#define LATEST_TEXT "_blood_zsh_latest"
 
 /*
  * ZLE's parameters are special and exist only while a widget runs, so ordinary
  * parameters that share their names never match. `private` ones are special too,
- * but hidden. This calls gethashnode2 rather
- * than paramtab->getnode because zsh is arm64e: it may sign the function
- * pointers it stores, and arm64 code cannot call a signed pointer.
+ * but hidden. This calls gethashnode2 rather than paramtab->getnode because zsh
+ * is arm64e: it may sign the function pointers it stores, and arm64 code cannot
+ * call a signed pointer.
  */
 static int
 zle_param(const char *name, int refused_flags)
@@ -50,31 +64,94 @@ in_widget(void)
            zle_param("region_highlight", PM_READONLY);
 }
 
-/* Returns the raw bytes of BUFFER on zsh's heap, which zsh frees after the widget. */
-static char *
-read_buffer(int *len)
-{
-    char *value = getsparam("BUFFER");
+/* Every string below that zhalloc or dupstring makes lives until the widget ends. */
 
-    return unmetafy(dupstring(value ? value : ""), len);
+/* BUFFER in zsh's metafied encoding. A widget may have unset it. */
+static char *
+read_buffer(void)
+{
+    char *buffer = getsparam("BUFFER");
+
+    return buffer ? buffer : dupstring("");
 }
 
 /*
- * Replaces our own text only: other widgets keep part of the user's line in
- * POSTDISPLAY, as narrow-to-region does. setsparam takes over the new value.
+ * Compiles ZSH_AUTOSUGGEST_HISTORY_IGNORE as zsh itself does HISTORY_IGNORE.
+ * NULL if it is unset, empty or malformed.
  */
+static Patprog
+ignored_entries(void)
+{
+    char *pattern = getsparam("ZSH_AUTOSUGGEST_HISTORY_IGNORE");
+
+    if (!pattern || !*pattern)
+        return NULL;
+    tokenize(pattern = dupstring(pattern));
+    remnulargs(pattern);
+    return patcompile(pattern, 0, NULL);
+}
+
+/*
+ * Whether the user ignores the entry `line`. Some patterns take minutes, so this
+ * lets signals through for ^C to work, but queued: zsh's matcher runs the traps
+ * where it is safe. They may free the history, so `*next` is looked up again
+ * after a signal; doing so every time would take quadratic time.
+ */
+static int
+is_ignored(Patprog ignored, char *line, Histent *next, const sigset_t *users_mask)
+{
+    zlong next_number = *next ? (*next)->histnum : 0;
+    int handled = queue_front, matches;
+    sigset_t blocked;
+
+    if (MB_METASTRLEN(line) > MATCH_LIMIT)
+        return 1;
+    queue_signals();
+    sigprocmask(SIG_SETMASK, users_mask, &blocked);
+    matches = pattry(ignored, line);
+    sigprocmask(SIG_SETMASK, &blocked, NULL);
+    unqueue_signals();
+    if (*next && queue_front != handled)
+        *next = gethistent(next_number, GETHIST_UPWARD);
+    return matches;
+}
+
+/*
+ * Copies one page of history entries, newest first and each ending in NUL, and
+ * moves `*entry` to the first one left out. The entries stay metafied, so none
+ * contains a NUL itself.
+ */
+static char *
+read_history(Histent *entry, size_t *len)
+{
+    size_t size = 0;
+    char *page, *end;
+    Histent stop;
+
+    for (stop = *entry; stop && size < PAGE_SIZE; stop = up_histent(stop))
+        size += strlen(stop->node.nam) + 1;
+    page = end = zhalloc(size + 1);
+    for (; *entry != stop; *entry = up_histent(*entry))
+        end = stpcpy(end, (*entry)->node.nam) + 1;
+    *len = size;
+    return page;
+}
+
+/* Replaces whatever is displayed after the buffer. */
 static void
-write_postdisplay(char *text, int len)
+write_postdisplay(const char *text)
 {
     char *current = getsparam("POSTDISPLAY");
-    int occupied = current && *current;
 
-    if (occupied && (!shown || strcmp(current, shown)))
-        return;
-    if (occupied || len) /* zsh 5.9 leaks the old value if both are empty */
-        setsparam("POSTDISPLAY", metafy(text, len, META_DUP));
-    zsfree(shown);
-    shown = ztrdup(getsparam("POSTDISPLAY"));
+    if (gethashnode2(paramtab, LATEST_TEXT)) {
+        char **latest = zalloc(2 * sizeof(*latest));
+
+        latest[0] = ztrdup(text);
+        latest[1] = NULL;
+        setaparam(LATEST_TEXT, latest);
+    }
+    if (*text || (current && *current)) /* zsh 5.9 leaks the old value if both are empty */
+        setsparam("POSTDISPLAY", ztrdup(text));
 }
 
 /*
@@ -103,52 +180,100 @@ write_highlights(char *regions, int len)
     setaparam("region_highlight", entries);
 }
 
-/* Returns the number of bytes written to `out`, or -1 if Blood trapped or refused. */
-static int
-call_blood(blood_export export, const char *in, int in_len, char *out)
+/* Ends a Blood call. Returns its status, or BLOOD_TRAPPED if its output cannot be trusted. */
+static int32_t
+leave_blood(int32_t status, uint32_t written, size_t size)
 {
-    uint32_t written = 0;
-    int32_t status, trap;
+    int32_t trap = blood_zsh_last_trap_code();
 
-    if (blood_zsh_thread_enter())
-        return -1;
-    status = export((const uint8_t *)in, in_len, (uint8_t *)out, SCRATCH_SIZE, &written);
-    trap = blood_zsh_last_trap_code();
     blood_zsh_thread_leave();
-    return trap || status != BLOOD_OK || written > SCRATCH_SIZE ? -1 : (int)written;
+    return trap || written > size ? BLOOD_TRAPPED : status;
 }
 
 /*
- * zsh runs builtins with signals unqueued, so without the queue a user's trap
- * could run inside an allocation, in zsh or in Blood, and corrupt the heap.
+ * Blocks every signal meanwhile. zsh would run a user's trap at once, even in
+ * the middle of an allocation, and the trap could free the history being read.
  */
 static int
-show(blood_export export, void (*write)(char *, int))
+show(int (*display)(const sigset_t *users_mask))
 {
-    char out[SCRATCH_SIZE], *buffer;
-    int len, written, status = NOT_IN_WIDGET;
+    int status = NOT_IN_WIDGET;
+    sigset_t all, users_mask;
 
-    queue_signals();
-    if (in_widget()) {
-        buffer = read_buffer(&len);
-        written = call_blood(export, buffer, len, out);
-        write(out, written < 0 ? 0 : written);
-        status = written < 0 ? BLOOD_FAILED : SHOWN;
-    }
-    unqueue_signals();
+    sigfillset(&all);
+    sigprocmask(SIG_BLOCK, &all, &users_mask);
+    if (in_widget())
+        status = display(&users_mask);
+    sigprocmask(SIG_SETMASK, &users_mask, NULL);
     return status;
+}
+
+/*
+ * Offers Blood the history, page by page, until it finds a match that the user
+ * does not ignore. The search starts where zsh's own $history does.
+ */
+static int
+suggest(const sigset_t *users_mask)
+{
+    Histent entry = gethistent(addhistnum(curhist, -1, HIST_FOREIGN), GETHIST_UPWARD);
+    Patprog ignored = ignored_entries();
+    char *buffer = read_buffer(), *history, *text;
+    size_t buffer_len = strlen(buffer), len;
+    int32_t status;
+
+    do {
+        uint64_t at = 0;
+
+        history = read_history(&entry, &len);
+        text = zhalloc(len + 1); /* a suggestion is part of an entry */
+        do {
+            uint32_t written = 0;
+
+            status = BLOOD_TRAPPED;
+            if (!blood_zsh_thread_enter()) {
+                status = blood_zsh_suggest((uint8_t *)buffer, buffer_len, (uint8_t *)history, len,
+                                           &at, (uint8_t *)text, len, &written);
+                status = leave_blood(status, written, len);
+            }
+            text[status == BLOOD_OK ? written : 0] = '\0';
+        } while (status == BLOOD_OK && ignored &&
+                 is_ignored(ignored, zhtricat(buffer, text, ""), &entry, users_mask));
+    } while (status == BLOOD_NO_MATCH && entry);
+    if (errflag) { /* ^C or a trap stopped the matcher, so its answer means nothing */
+        status = BLOOD_TRAPPED;
+        *text = '\0';
+    }
+    write_postdisplay(text);
+    return status == BLOOD_OK || status == BLOOD_NO_MATCH ? SHOWN : FAILED;
+}
+
+static int
+highlight(UNUSED(const sigset_t *users_mask))
+{
+    char *buffer = dupstring(read_buffer()), regions[SCRATCH_SIZE];
+    int32_t status = BLOOD_TRAPPED;
+    uint32_t written = 0;
+    int len;
+
+    unmetafy(buffer, &len);
+    if (!blood_zsh_thread_enter()) {
+        status = blood_zsh_highlight((uint8_t *)buffer, len, (uint8_t *)regions, SCRATCH_SIZE, &written);
+        status = leave_blood(status, written, SCRATCH_SIZE);
+    }
+    write_highlights(regions, status == BLOOD_OK ? written : 0);
+    return status == BLOOD_OK ? SHOWN : FAILED;
 }
 
 static int
 bin_blood_suggest(UNUSED(char *nam), UNUSED(char **args), UNUSED(Options ops), UNUSED(int func))
 {
-    return show(blood_zsh_suggest, write_postdisplay);
+    return show(suggest);
 }
 
 static int
 bin_blood_highlight(UNUSED(char *nam), UNUSED(char **args), UNUSED(Options ops), UNUSED(int func))
 {
-    return show(blood_zsh_highlight, write_highlights);
+    return show(highlight);
 }
 
 static struct builtin bintab[] = {
@@ -192,14 +317,15 @@ boot_(UNUSED(Module m))
     return 0;
 }
 
-/* Outside a widget there is nothing to clear: zsh drops both parameters with each line. */
+/*
+ * Outside a widget there is nothing to clear: zsh drops region_highlight with
+ * each line. POSTDISPLAY is left to whoever called blood_suggest.
+ */
 int
 cleanup_(Module m)
 {
-    if (in_widget()) {
-        write_postdisplay("", 0);
+    if (in_widget())
         write_highlights("", 0);
-    }
     return setfeatureenables(m, &module_features, NULL);
 }
 
@@ -211,7 +337,5 @@ finish_(UNUSED(Module m))
 
     for (i = 0; i < sizeof(bintab) / sizeof(*bintab); i++)
         bintab[i].node.flags = 0; /* the `disable` builtin sets DISABLED */
-    zsfree(shown);
-    shown = NULL;
     return 0;
 }

@@ -43,9 +43,10 @@ respond(const char *fine, const uint8_t *buffer, size_t len, uint8_t *out, uint3
 }
 
 int32_t
-blood_zsh_suggest(const uint8_t *buffer, size_t len, uint8_t *out, size_t cap, uint32_t *written)
+blood_zsh_suggest(const uint8_t *buffer, size_t len, const uint8_t *history, size_t history_len,
+                  uint64_t *at, uint8_t *out, size_t cap, uint32_t *written)
 {
-    (void)cap;
+    (void)history, (void)history_len, (void)at, (void)cap;
     return respond(" fine", buffer, len, out, written);
 }
 

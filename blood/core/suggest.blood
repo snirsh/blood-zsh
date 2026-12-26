@@ -1,14 +1,18 @@
 namespace blood_zsh.core
 
-/// Appends the text to show after the cursor line; nothing for an empty buffer.
+/// What to show after `buffer`: the rest of the newest history entry that starts with it, or `None`
+/// if no entry does. An empty buffer has no suggestion.
 ///
-/// Until M3 brings history suggestions this is a marker, ` [blood LEN:FNV1A]`. It depends on every
-/// byte of the buffer, so a test can tell that the whole live buffer arrived intact.
-pub fn suggest(buffer: [u8], mut out: std.bytes.Bytes) {
-    if buffer.len() == 0 { return }
-    out.push_str(" [blood ")
-    out.push_u64(buffer.len())
-    out.push_byte(':')
-    out.push_hex(std.hash.fnv1a32(buffer).to_u64(), 8, .Lower)
-    out.push_byte(']')
+/// `history` holds whole entries, newest first, each ending in NUL. The search starts at offset `at`
+/// and leaves `at` after the entry it found, so that a caller can go on to the next older match. As
+/// in zsh-autosuggestions, an entry equal to `buffer` counts as a match with nothing left to show.
+pub fn suggest(buffer: [u8], history: [u8], mut at: u64) -> Option<[u8]> {
+    if buffer.len() == 0 { return .None }
+    while at < history.len() {
+        let end = std.bytes.find_byte(history, at, history.len(), 0)
+        let entry = history[at..end]
+        at = end + 1
+        if std.bytes.starts_with(entry, buffer) { return .Some(entry[buffer.len()..]) }
+    }
+    .None
 }

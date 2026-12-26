@@ -1,22 +1,78 @@
 namespace blood_zsh.core
 
-priv fn suggested(buffer: [u8]) -> str fails { std.Malformed } {
-    let out = std.bytes.Bytes.new()
-    suggest(buffer, mut out)
-    out.to_str()?
+/// The first suggestion as text, or `none` if no entry matches.
+priv fn suggested(buffer: [u8], history: [u8]) -> str fails { std.Malformed } {
+    let at: u64 = 0
+    next(buffer, history, mut at)?
 }
 
-test "suggest shows nothing for an empty buffer" {
-    assert suggested(b"")? == ""
+priv fn next(buffer: [u8], history: [u8], mut at: u64) -> str fails { std.Malformed } {
+    match suggest(buffer, history, mut at) {
+        .Some(rest) => std.bytes.to_str(rest)?.clone(),
+        .None => "none",
+    }
 }
 
-test "suggest writes the byte length and the published FNV-1a value" {
-    assert suggested(b"a")? == " [blood 1:e40c292c]"
-    assert suggested(b"foobar")? == " [blood 6:bf9cf968]"
+test "suggest completes the buffer from history" {
+    assert suggested(b"git st", b"git status\x00")? == "atus"
 }
 
-test "suggest covers NUL and non-UTF-8 bytes" {
-    assert suggested(b"\x00")? == " [blood 1:050c5d1f]"
-    assert suggested(b"a\x00b")? != suggested(b"a\x00c")?
-    assert suggested(b"\xff")? != suggested(b"\xfe")?
+test "suggest prefers the newest match" {
+    let history = b"ls\x00git status\x00git stash\x00"
+    assert suggested(b"git st", history)? == "atus"
+    assert suggested(b"git sta", history)? == "tus"
+    assert suggested(b"git stas", history)? == "h"
+}
+
+test "suggest has nothing for an empty buffer" {
+    assert suggested(b"", b"ls\x00")? == "none"
+    assert suggested(b"", b"")? == "none"
+}
+
+test "suggest goes on to older matches" {
+    let history = b"ls -l\x00cd\x00ls\x00ls -a\x00"
+    let at: u64 = 0
+    assert next(b"ls", history, mut at)? == " -l"
+    assert at == 6
+    assert next(b"ls", history, mut at)? == ""
+    assert next(b"ls", history, mut at)? == " -a"
+    assert next(b"ls", history, mut at)? == "none"
+    assert next(b"ls", history, mut at)? == "none"
+}
+
+test "suggest finds no match" {
+    assert suggested(b"cd", b"")? == "none"
+    assert suggested(b"cd", b"ls\x00echo cd\x00")? == "none"
+    assert suggested(b"lsof", b"ls\x00of\x00")? == "none"
+    assert suggested(b"LS", b"ls -l\x00")? == "none"
+}
+
+test "suggest stops at an entry equal to the buffer" {
+    assert suggested(b"ls", b"ls\x00ls -l\x00")? == ""
+    assert suggested(b"ls", b"ls -l\x00ls\x00")? == " -l"
+}
+
+test "suggest treats pattern characters and escapes literally" {
+    assert suggested(b"ls *", b"ls foo\x00ls *.c\x00")? == ".c"
+    assert suggested(b"a\\", b"ab\x00a\\ b\x00")? == " b"
+    assert suggested(b"[a", b"a]\x00[a]\x00")? == "]"
+}
+
+test "suggest keeps newlines inside an entry" {
+    assert suggested(b"for", b"for x\ndo :\ndone\x00")? == " x\ndo :\ndone"
+}
+
+test "suggest never matches across entries" {
+    assert suggested(b"a\x00b", b"a\x00b\x00")? == "none"
+    assert suggested(b"\x00", b"\x00a\x00")? == "none"
+}
+
+test "suggest compares bytes, whatever their encoding" {
+    assert suggested(b"\xff", b"\xfe1\x00\xff2\x00")? == "2"
+    assert suggested(b"h\xc3\xa9", b"h\xc3\xa8 no\x00h\xc3\xa9 yes\x00")? == " yes"
+}
+
+test "suggest accepts a last entry without its NUL" {
+    assert suggested(b"l", b"ls")? == "s"
+    assert suggested(b"x", b"ls")? == "none"
 }

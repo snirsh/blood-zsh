@@ -15,6 +15,11 @@ shellcheck scripts/*.sh
 
 info "zsh and Python syntax"
 "$ZSH_BIN" -n zsh/blood-zsh.zsh
+# A parameter in a [[ ]] pattern can break that line for good; the top of the glue says why.
+if grep -nE '^ *([^# ].*)?\[\[.* (=|==|!=) [^]&|]*\$' zsh/blood-zsh.zsh; then
+    echo "zsh/blood-zsh.zsh: compare with _blood-zsh-same instead" >&2
+    exit 1
+fi
 python3 -c 'import ast, sys; ast.parse(open(sys.argv[1]).read())' tests/pty/zle_test.py
 
 info "Blood"

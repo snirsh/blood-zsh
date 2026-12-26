@@ -12,10 +12,10 @@ Both upstream plugins hook zsh's line editor (ZLE) in-process on every keystroke
 - `blood/`: Blood package. A small FFI boundary layer plus the pure core.
 - `workspace.blood`: the Blood workspace (`blood`, `blood/core`).
 - `blood/core/`: pure Blood core. Zero zsh, FFI, or filesystem imports. Unit-testable with `blood test` without `zmodload`.
-- `zsh/`: the ~20-line ZLE widget wrapper that calls the module's builtins.
+- `zsh/`: the ZLE glue: the redraw hook that calls the module's builtins, the wrappers around accept widgets, and the `autosuggest-*` widgets. Only what needs zsh itself; what to suggest or highlight is decided in `blood/core/`.
 - `include/`: generated `blood_zsh.h` (build output, gitignored).
 - `compat/`: quarantined Blood v0.0.23 compiler workarounds, each with a minimal repro test.
-- `tests/`: unit, PTY integration, security, edge tests. `bench/`: fixtures and benchmark harness.
+- `tests/`: FFI contract, fault injection, PTY integration, security and edge tests. Blood unit tests sit next to the code in `blood/`. `bench/` (from M4): fixtures and benchmark harness.
 - `scripts/`: `check.sh`, `test.sh`, `bench.sh`, plus `build.sh` (builds `build/blood_zsh.so`) and `zsh-headers.sh` (generates and caches zsh's headers). `toolchain/versions.env`: pinned versions.
 
 ## Invariants (judgment calls live here; enforceable rules live in scripts/check.sh)
@@ -36,7 +36,7 @@ Both upstream plugins hook zsh's line editor (ZLE) in-process on every keystroke
 ```sh
 scripts/check.sh   # tools present, pins match, C shim -Wall -Wextra -Werror, shellcheck, Blood check/lint/test, builds
 scripts/test.sh    # unit tests + PTY integration + security + edge tests
-scripts/bench.sh   # p50/p95/p99 keystroke latency vs pure-zsh plugins on fixed synthetic fixtures
+scripts/bench.sh   # from M4: p50/p95/p99 keystroke latency vs pure-zsh plugins on fixed synthetic fixtures
 ```
 
 ## Commits
@@ -49,5 +49,5 @@ scripts/bench.sh   # p50/p95/p99 keystroke latency vs pure-zsh plugins on fixed 
 
 - **M1 Scaffold** (done): agent-first repo, pins, scripts, CI skeleton, docs.
 - **M2 Minimal module** (done): Blood staticlib + C shim loads in zsh via `zmodload`, reads and writes the live ZLE buffer; PTY test proves it; `zmodload -u` + reload is idempotent.
-- **M3 Autosuggestions**: history-prefix suggestions rendered via `POSTDISPLAY`, PTY-tested, passive-only security test.
-- **M4 Syntax highlighting**: highlighting via `region_highlight`, PTY-tested, benchmarks vs pure-zsh plugins.
+- **M3 Autosuggestions** (done): history-prefix suggestions rendered via `POSTDISPLAY`, accepted whole or in part, PTY-tested, passive-only security test.
+- **M4 Syntax highlighting**: highlighting via `region_highlight`, PTY-tested, benchmarks vs pure-zsh plugins, shown in the README with graphs in the Blood language's visual style.

@@ -7,7 +7,18 @@
 #include <stdio.h>
 #include <string.h>
 
-typedef int32_t (*blood_export)(const uint8_t *, size_t, uint8_t *, size_t, uint32_t *);
+/* Calls an export on `in`; blood_zsh_suggest searches a fixed page of history. */
+typedef int32_t (*call)(const uint8_t *in, size_t len, uint8_t *out, size_t cap, uint32_t *written);
+
+static const uint8_t history[] = "ls\0a tail\0a longer tail";
+
+static int32_t
+suggest(const uint8_t *in, size_t len, uint8_t *out, size_t cap, uint32_t *written)
+{
+    uint64_t at = 0;
+
+    return blood_zsh_suggest(in, len, history, sizeof history, &at, out, cap, written);
+}
 
 static int failures;
 
@@ -21,7 +32,7 @@ check(int ok, const char *export, const char *what)
 }
 
 static void
-check_export(const char *name, blood_export export, const char *expected)
+check_export(const char *name, call export, const char *expected, int32_t empty_status)
 {
     const uint8_t *in = (const uint8_t *)"a";
     uint8_t out[64];
@@ -40,17 +51,44 @@ check_export(const char *name, blood_export export, const char *expected)
     check(!status && blood_zsh_last_trap_code(), name, "traps on overlapping buffers");
 
     status = export(NULL, 0, out, sizeof out, &written);
-    check(status == 1 && !written && !blood_zsh_last_trap_code(), name, "recovers, and accepts an empty buffer");
+    check(status == empty_status && !written && !blood_zsh_last_trap_code(), name,
+          "recovers, and accepts an empty buffer");
     status = export(in, 1, out, 3, &written);
     check(status == 2 && !written && !blood_zsh_last_trap_code(), name, "refuses a short output buffer");
+}
+
+static void
+check_pages(void)
+{
+    const char *name = "blood_zsh_suggest";
+    const uint8_t *in = (const uint8_t *)"a";
+    uint8_t out[16];
+    uint64_t at = 0;
+    uint32_t written = 9;
+    int32_t status;
+
+    status = blood_zsh_suggest(in, 1, history, 3, &at, out, sizeof out, &written);
+    check(status == 3 && !written, name, "reports a page without a match");
+    at = 0;
+    blood_zsh_suggest(in, 1, history, sizeof history, &at, out, sizeof out, &written);
+    status = blood_zsh_suggest(in, 1, history, sizeof history, &at, out, sizeof out, &written);
+    check(status == 1 && written == 12 && !memcmp(out, " longer tail", 12), name, "goes on to the next match");
+    /* The shim hands over an empty page when there is no history. */
+    at = 0;
+    status = blood_zsh_suggest(in, 1, out, 0, &at, out + 1, 0, &written);
+    check(status == 3 && !blood_zsh_last_trap_code(), name, "accepts an empty page");
+    at = UINT64_MAX;
+    status = blood_zsh_suggest(in, 1, history, sizeof history, &at, out, sizeof out, &written);
+    check(status == 3 && !blood_zsh_last_trap_code(), name, "finds nothing past the end");
 }
 
 int
 main(void)
 {
     check(!blood_zsh_thread_enter(), "blood_zsh_thread_enter", "succeeds");
-    check_export("blood_zsh_suggest", blood_zsh_suggest, " [blood 1:e40c292c]");
-    check_export("blood_zsh_highlight", blood_zsh_highlight, "0 1 underline\n");
+    check_export("blood_zsh_suggest", suggest, " tail", 3);
+    check_export("blood_zsh_highlight", blood_zsh_highlight, "0 1 underline\n", 1);
+    check_pages();
     blood_zsh_thread_leave();
     if (!failures)
         puts("ffi contract: OK");

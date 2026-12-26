@@ -1,17 +1,28 @@
 namespace blood_zsh
 
 test "an export writes its result and its length" {
-    let out: [u8; 32] = [0; 32]
+    let out: [u8; 8] = [0; 8]
     let written: u32 = 9
-    assert suggest(b"a", mut out, mut written) == OK
-    assert written == 19
-    assert std.bytes.to_str(out[0..19])? == " [blood 1:e40c292c]"
+    let at: u64 = 0
+    assert suggest(b"git", b"ls\x00git log\x00", mut at, mut out, mut written) == OK
+    assert written == 4
+    assert std.bytes.to_str(out[0..4])? == " log"
 }
 
 test "an export that lacks room writes nothing" {
-    let out: [u8; 18] = [7; 18]
+    let out: [u8; 3] = [7; 3]
     let written: u32 = 9
-    assert suggest(b"a", mut out, mut written) == OUTPUT_TOO_SMALL
+    let at: u64 = 0
+    assert suggest(b"git", b"git log\x00", mut at, mut out, mut written) == OUTPUT_TOO_SMALL
+    assert written == 0
+    assert out[0] == 7
+}
+
+test "suggest reports a page without a match" {
+    let out: [u8; 8] = [7; 8]
+    let written: u32 = 9
+    let at: u64 = 0
+    assert suggest(b"git", b"ls\x00", mut at, mut out, mut written) == NO_MATCH
     assert written == 0
     assert out[0] == 7
 }
