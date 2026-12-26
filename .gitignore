@@ -1,0 +1,24 @@
+# build outputs
+/build/
+/dist/
+*.o
+*.a
+*.so
+*.bundle
+*.dylib
+/include/blood_zsh.h
+
+# generated zsh headers (config.h, Src/zsh.mdh) live in a cached build dir
+/.cache/
+
+# Blood caches
+/.blood/
+
+# temp PTY logs and test scratch
+*.pty.log
+/tests/tmp/
+
+# bench output
+/bench/out/
+
+.DS_Store
