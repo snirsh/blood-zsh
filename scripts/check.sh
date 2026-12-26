@@ -23,21 +23,35 @@ blood lint
 blood test
 
 info "pure core"
-# `blood check` accepts all of these in blood/core, so the boundary needs its own gate.
-impure='extern[[:space:]]+service|@export|@c_fn|@intrinsic|(^|[^[:alnum:]_])(needs|provide)([^[:alnum:]_]|$)|std\.(sys|os|ffi|Unsafe)([^[:alnum:]_]|$)|zsh_shim'
-if grep -rnE "$impure" blood/core --include='*.blood' | grep -vE '^[^:]*:[0-9]+:[[:space:]]*//'; then
-  fail "blood/core must stay free of FFI, host services and zsh"
-fi
+# `blood check` accepts FFI and host services in blood/core, so the boundary needs its own gate. It
+# drops comments and strings (except ones with `${..}`, which hold code), then allows only the listed
+# parts of std. Extend the list only with modules that cannot reach the host.
+[ -f blood/core/package.blood ] || fail "blood/core is missing"
+impure=$(find blood/core -name '*.blood' | while IFS= read -r f; do
+  sed -E 's/"([^"\\$]|\\.|\$[^{])*"/""/g; s,//.*,,' "$f" |
+    awk -v f="$f" '{
+      line = $0
+      bad = line ~ /extern[ \t]+service|@export|@c_fn|@intrinsic/ ||
+            line ~ /(^|[^A-Za-z0-9_])(needs|provide|allow_ffi|ffi)([^A-Za-z0-9_]|$)/
+      while (match(line, /std\.[A-Za-z0-9_#]+/)) {
+        name = substr(line, RSTART + 4, RLENGTH - 4)
+        if (name !~ /^(bytes|hash|text|num|slice|Malformed)$/) bad = 1
+        line = substr(line, RSTART + RLENGTH)
+      }
+      if (bad) print f ":" NR ": " $0
+    }'
+done)
+[ -z "$impure" ] || fail "blood/core must stay free of FFI, host services and zsh:
+$impure"
 
 info "module (C shim with -Wall -Wextra -Werror)"
 scripts/build.sh
 
 info "compat workarounds"
-found_repro=0
 for f in compat/*repro*; do
-  [ -e "$f" ] || continue
-  found_repro=1
+  [ -e "$f" ] || { echo "no quarantined workarounds"; break; }
+  [ -x "$f" ] || fail "$f must be executable, so that this gate can run it"
+  "$f" || fail "$f"
 done
-[ "$found_repro" = 1 ] || echo "no quarantined workarounds"
 
 echo "check: OK"

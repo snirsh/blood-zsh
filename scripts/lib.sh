@@ -19,11 +19,14 @@ check_pins() {
   # shellcheck disable=SC2016 # expanded by zsh, not this shell
   zactual=$("$ZSH_BIN" -f -c 'print -r -- $ZSH_VERSION')
   [ "$zactual" = "$ZSH_VERSION" ] || fail "zsh version $zactual != pinned $ZSH_VERSION"
+  # shellcheck disable=SC2016
+  zactual=$("$ZSH_BIN" -f -c 'print -r -- $ZSH_PATCHLEVEL')
+  [ "$zactual" = "$ZSH_PATCHLEVEL" ] || fail "zsh patchlevel $zactual != pinned $ZSH_PATCHLEVEL"
 }
 
-# link_module BLOOD_LIB OUT: link the C shim with a Blood library into a zsh module. Only the six
-# module entry points are exported. The final mv gives OUT a new inode, because rewriting a signed
-# image that a running zsh has mapped kills that zsh.
+# link_module BLOOD_LIB OUT: link the C shim with a Blood library into a zsh module. OUT appears only
+# once it passes verify_module, and always as a new file, because rewriting a signed image that a
+# running zsh has mapped kills that zsh.
 link_module() {
   headers=$("$ROOT/scripts/zsh-headers.sh")
   clang -bundle -undefined dynamic_lookup -arch arm64 -O2 -Wall -Wextra -Werror \
@@ -31,6 +34,24 @@ link_module() {
     -I"$ROOT/include" -I"$headers" -I"$headers/Src" \
     -Wl,-exported_symbol,_setup_ -Wl,-exported_symbol,_features_ -Wl,-exported_symbol,_enables_ \
     -Wl,-exported_symbol,_boot_ -Wl,-exported_symbol,_cleanup_ -Wl,-exported_symbol,_finish_ \
-    "$ROOT/shim/zsh_shim.c" "$1" -o "$2.tmp"
-  mv "$2.tmp" "$2"
+    "$ROOT/shim/zsh_shim.c" "$1" -o "$2.$$"
+  problem=$(verify_module "$2.$$")
+  if [ -n "$problem" ]; then
+    rm -f "$2.$$"
+    fail "$2: $problem"
+  fi
+  mv "$2.$$" "$2"
+}
+
+# verify_module FILE: print what is wrong with a linked module, or nothing. The linker's
+# `-undefined dynamic_lookup` accepts any missing symbol, so look each one up in the pinned zsh.
+verify_module() {
+  missing=$({
+    nm -gU -arch arm64e "$ZSH_BIN" | awk '{ print "has", $3 }'
+    nm -m "$1" | sed -nE 's/.*\(undefined\) (weak )?external ([^ ]*) \(dynamically looked up\)/needs \2/p'
+  } | awk '$1 == "has" { has[$2] } $1 == "needs" && !($2 in has) { print $2 }')
+  [ -z "$missing" ] || echo "symbols missing from $ZSH_BIN:" "$missing"
+  exports=$(nm -gU "$1" | awk '{ print $3 }' | sort | tr '\n' ' ')
+  [ "$exports" = "_boot_ _cleanup_ _enables_ _features_ _finish_ _setup_ " ] ||
+    echo "unexpected exports: $exports"
 }

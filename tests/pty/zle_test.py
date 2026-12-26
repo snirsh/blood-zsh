@@ -13,7 +13,9 @@ import pathlib
 import pty
 import re
 import select
+import shlex
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -53,9 +55,16 @@ zle -N test-eval; bindkey '^Xe' test-eval
 
 # Everything a load could leave behind, in a stable order.
 snapshot() {
-  { print -l -- ${(ok)functions} ${(ok)builtins} $module_path; zle -lL; zstyle -L } > $ZDOTDIR/$1
+  { print -l -- ${(ok)functions} ${(ok)builtins} $module_path ${(ok)aliases}
+    typeset +; setopt; bindkey -L; zle -lL; zstyle -L } > $ZDOTDIR/$1
 }
 """
+
+
+SOURCE = "source $ZDOTDIR/glue.zsh"
+OTHER_PLUGIN = ("autoload -Uz add-zle-hook-widget; other-hook() {}; "
+                "add-zle-hook-widget line-pre-redraw other-hook; add-zle-hook-widget line-finish other-hook")
+USE_FAULTY_BLOOD = f"module_path+=({shlex.quote(str(ROOT / 'build/fault'))})"
 
 
 def marker(buffer):
@@ -76,8 +85,14 @@ def underline(buffer):
 
 
 class Shell:
-    def __init__(self, module_dir=ROOT / "build", load=True, locale="en_US.UTF-8"):
+    """An interactive zsh that has sourced SETUP and, unless `load` is false, the glue.
+
+    `before` runs ahead of the glue. The glue is reached through a symlink, and finds build/ itself.
+    """
+
+    def __init__(self, before="", load=True, locale="en_US.UTF-8"):
         self.home = pathlib.Path(tempfile.mkdtemp(prefix="blood-zsh-pty."))
+        (self.home / "glue.zsh").symlink_to(ROOT / "zsh/blood-zsh.zsh")
         (self.home / "history").write_text(HISTORY)
         (self.home / "setup.zsh").write_text(SETUP)
         self.output = b""
@@ -92,9 +107,10 @@ class Shell:
         fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
         self.wait_for_zle(0)
         self.run("source $ZDOTDIR/setup.zsh")
-        self.run(f"module_path+=({module_dir})")
+        if before:
+            self.run(before)
         if load:
-            self.run(f"source {ROOT}/zsh/blood-zsh.zsh")
+            self.run(SOURCE)
 
     def __enter__(self):
         return self
@@ -186,6 +202,14 @@ class Shell:
         raise AssertionError("zsh did not exit")
 
 
+def run_script(script):
+    """Runs `script` in a non-interactive zsh and returns its stdout and stderr."""
+    with tempfile.TemporaryDirectory(prefix="blood-zsh-pty.") as home:
+        env = {"HOME": home, "ZDOTDIR": home, "PATH": "/usr/bin:/bin", "TERM": "xterm"}
+        result = subprocess.run([ZSH, "-f", "-c", script], env=env, capture_output=True, timeout=TIMEOUT)
+    return result.stdout, result.stderr
+
+
 def plain(output):
     return re.sub(rb"\x1b\[[0-9;]*m", b"", output)
 
@@ -210,35 +234,42 @@ def test_reads_and_writes_the_live_buffer():
         assert re.search(rb"\x1b\[4mecho\x1b\[(24|0)?m", raw), raw
 
 
-def test_runs_only_what_was_typed():
+def test_runs_and_records_only_what_was_typed():
     with Shell() as shell:
-        shell.send(b"print -r -- hi")
-        shell.check_shown(b"print -r -- hi")
-        suggestion = marker(b"print -r -- hi")
-        shell.screen_after(b"\x0c", b"READY> print -r -- hi" + suggestion)
+        command = b"print -r -- hi"
+        shell.send(command)
+        shell.check_shown(command)
+        shell.screen_after(b"\x0c", b"READY> " + command + marker(command))
         raw = plain(shell.screen_after(b"\n", b"\nhi\r\n"))
         # The final redraw blanks the marker out of the accepted line, and nothing brings it back.
-        erased = rb"\x1b\[K| {%d}" % len(suggestion.strip())
+        erased = rb"\x1b\[K| {%d}" % len(marker(command).strip())
         assert re.search(erased, raw.split(b"\nhi")[0]) and b"[blood" not in raw, raw
         shell.check_shown(b"")
+        shell.run("fc -ln -2 > $ZDOTDIR/recent")
+        source = f"{SOURCE}; print -n done > $ZDOTDIR/finished".encode()
+        equal(shell.file("recent"), source + b"\n" + command + b"\n")
 
 
 def test_reload_is_idempotent():
-    source = f"source {ROOT}/zsh/blood-zsh.zsh"
-    with Shell(load=False) as shell:
-        shell.run(f"{source}; snapshot loaded")
+    # OTHER_PLUGIN's hooks must survive both loading and unloading.
+    with Shell(before=OTHER_PLUGIN, load=False) as shell:
+        shell.run("snapshot initial")
+        shell.run(f"{SOURCE}; snapshot loaded")
         shell.run("blood-zsh-unload; snapshot unloaded")
-        shell.run(f"repeat 25 {{ {source}; blood-zsh-unload; ( : ) }}; snapshot unloaded-again")
-        shell.run(f"{source}; snapshot loaded-again")
-        shell.run(f"{source}; snapshot sourced-twice")
+        shell.run(f"repeat 25 {{ {SOURCE}; blood-zsh-unload; ( : ) }}; snapshot unloaded-again")
+        shell.run(f"{SOURCE}; snapshot loaded-again")
+        shell.run(f"{SOURCE}; snapshot sourced-twice")
         shell.run("repeat 25 { zmodload -u blood_zsh; ( : ); zmodload blood_zsh }; snapshot remodloaded")
         for name in ("loaded-again", "sourced-twice", "remodloaded"):
             equal(shell.file(name), shell.file("loaded"))
         equal(shell.file("unloaded-again"), shell.file("unloaded"))
-        leftovers = [line for line in shell.file("unloaded").decode().splitlines()
-                     if "blood" in line and line != str(ROOT / "build")]
-        equal(leftovers, [])
+        # Unloading leaves nothing but the module_path entry.
+        initial = shell.file("initial").decode().splitlines()
+        left = [line for line in shell.file("unloaded").decode().splitlines() if line not in initial]
+        equal(left, [str(ROOT / "build")])
 
+        # `disable` must not outlive the module that was loaded when it ran.
+        shell.run("disable blood_suggest blood_highlight; zmodload -u blood_zsh; zmodload blood_zsh")
         shell.send(b"echo hi")
         shell.check_shown(b"echo hi")
         shell.send(b"\x15")
@@ -249,20 +280,77 @@ def test_reload_is_idempotent():
         shell.exit()
 
 
+def test_works_under_any_user_options():
+    for option in ("ksh_arrays", "posix_builtins", "sh_word_split", "no_unset", "err_return",
+                   "warn_create_global", "ksh_glob"):
+        # A plugin that loaded add-zle-hook-widget first decides which options that function runs under.
+        for before, after in ((f"setopt {option}", ":"), (":", f"setopt {option}"),
+                              (OTHER_PLUGIN, f"setopt {option}")):
+            with Shell(before=before) as shell:
+                shell.run(after)
+                shell.send(b"echo hi")
+                shell.check_shown(b"echo hi")
+                shell.send(b"\x15")
+                shell.run(f"blood-zsh-unload; {SOURCE}; blood-zsh-unload; {SOURCE}")
+                shell.send(b"echo hi")
+                shell.check_shown(b"echo hi")
+                assert not re.search(rb"No such|not found|Usage|bad |parameter not set", shell.output), shell.output
+
+
+def test_loads_before_zle_does():
+    # In a .zshrc the glue runs before zsh loads ZLE itself.
+    script = f"{shlex.quote(str(ROOT / 'zsh/blood-zsh.zsh'))}; print $? $+widgets[_blood-zsh-redraw]"
+    equal(run_script(f"zmodload -e zsh/zle && exit 9; source {script}"), (b"0 1\n", b""))
+
+
+def test_a_failed_load_leaves_nothing():
+    with Shell(load=False) as shell:
+        (shell.home / "zsh").mkdir()
+        shutil.copy(ROOT / "zsh/blood-zsh.zsh", shell.home / "zsh")  # no build/ next to it
+        shell.run("source $ZDOTDIR/zsh/blood-zsh.zsh; print -r -- $? ${(M)${(k)functions}:#*blood*} > $ZDOTDIR/failed")
+        equal(shell.file("failed"), b"1\n")
+
+
+def test_disabled_builtins_stay_quiet():
+    with Shell() as shell:
+        for builtin, survivor in (("blood_highlight", "postdisplay"), ("blood_suggest", "highlights")):
+            shell.run(f"disable {builtin}")
+            shell.send(b"echo hi")
+            state = shell.state()
+            for name, want in (("postdisplay", marker(b"echo hi")), ("highlights", underline(b"echo hi"))):
+                equal(state[name], want if name == survivor else b"")
+            shell.send(b"\x15")
+            shell.run(f"enable {builtin}")
+        assert b"not found" not in shell.output, shell.output
+
+
 def test_unload_inside_a_widget_clears_the_display():
     with Shell() as shell:
         shell.send(b"echo hi")
-        shell.widget("region_highlight+=('0 2 bold memo=other')")
-        # Redraws replace this module's region and keep the other plugin's.
-        equal(shell.state()["highlights"], b"0 2 bold memo=other\n" + underline(b"echo hi"))
+        # The second memo only starts like this module's own.
+        others = b"0 2 bold memo=other\n1 3 bold memo=blood-zsh-theme"
+        shell.widget("region_highlight+=(%s)" % " ".join(f"'{line}'" for line in others.decode().split("\n")))
+        # Redraws replace this module's region and keep the other plugins'.
+        equal(shell.state()["highlights"], others + b"\n" + underline(b"echo hi"))
         shell.widget("zmodload -u blood_zsh")
         # The hook is still installed, so typing also shows that it stays quiet.
         shell.send(b"!")
         state = shell.state()
         equal(state["buffer"], b"echo hi!")
-        equal((state["postdisplay"], state["highlights"]), (b"", b"0 2 bold memo=other"))
+        equal((state["postdisplay"], state["highlights"]), (b"", others))
         assert b"not found" not in shell.output, shell.output
         shell.exit()
+
+
+def test_keeps_text_that_another_widget_displays():
+    with Shell() as shell:
+        shell.send(b"echo hi")
+        shell.check_shown(b"echo hi")
+        shell.widget("POSTDISPLAY=theirs")
+        shell.send(b"!")
+        equal(shell.state()["postdisplay"], b"theirs")
+        shell.widget("POSTDISPLAY=")
+        shell.check_shown(b"echo hi!")
 
 
 def test_edge_inputs():
@@ -310,58 +398,98 @@ def test_never_executes_or_records_the_buffer():
         equal(shell.file("history").decode(), HISTORY)
 
 
-def test_does_nothing_without_writable_zle_state():
+def test_statuses_and_untouched_namesakes():
+    names = "BUFFER=mine POSTDISPLAY=mine region_highlight=(mine)"
+    probe = "blood_suggest; a=$?; blood_highlight; print -rn -- $a $? $POSTDISPLAY $region_highlight > $ZDOTDIR/"
     with Shell() as shell:
-        shell.run("blood_suggest; a=$?; blood_highlight; print -rn -- $a $? ${+POSTDISPLAY} "
-                  "${+region_highlight} > $ZDOTDIR/plain")
-        equal(shell.file("plain"), b"2 2 0 0")
-        shell.run("BUFFER=mine POSTDISPLAY=mine; blood_suggest; print -rn -- $? $POSTDISPLAY > "
-                  "$ZDOTDIR/namesake; unset BUFFER POSTDISPLAY")
-        equal(shell.file("namesake"), b"2 mine")
+        shell.run(probe + "unset")
+        equal(shell.file("unset"), b"2 2")
+        shell.run(f"{names}; {probe}global; unset BUFFER POSTDISPLAY region_highlight")
+        equal(shell.file("global"), b"2 2 mine mine")
+        shell.run("zmodload zsh/param/private")  # on its own line, so that `private` parses arrays below
+        shell.run(f"() {{ private {names}; {probe}private }}")
+        equal(shell.file("private"), b"2 2 mine mine")
         # Completion widgets see ZLE's parameters read-only.
-        shell.run("in-completion() { blood_suggest; print -rn -- $? > $ZDOTDIR/completion }; "
-                  "zle -C in-completion complete-word in-completion")
+        shell.run(f"in-completion() {{ {probe}completion }}; zle -C in-completion complete-word in-completion")
         shell.send(b"echo hi")
         shell.widget("zle in-completion")
-        equal(shell.file("completion"), b"2")
+        equal(shell.file("completion")[:3], b"2 2")
+        shell.widget(probe + "widget")
+        equal(shell.file("widget"), b"0 0" + b" " + marker(b"echo hi") + b" " + underline(b"echo hi"))
         shell.check_shown(b"echo hi")
 
 
 def test_blood_failures_clear_the_display():
-    with Shell(module_dir=ROOT / "build/fault") as shell:
-        for buffer in (b"trap here", b"refuse here"):
-            shell.send(b"\x15" + buffer)
-            shell.widget("POSTDISPLAY=stale; region_highlight=('0 1 bold' '0 2 underline memo=blood-zsh'); "
-                         "blood_suggest; a=$?; blood_highlight; print -rn -- $a $? > $ZDOTDIR/statuses")
-            equal(shell.file("statuses"), b"1 1")
+    # The second hook must still run after a failure in this module's own.
+    before = USE_FAULTY_BLOOD + "; others=0; other-hook() { (( others++ )); return 0 }"
+    with Shell(before=before) as shell:
+        shell.run("add-zle-hook-widget line-pre-redraw other-hook")
+        for fault in (b"trap here", b"refuse here", b"long here", b"enter"):
+            shell.run("unset BLOOD_FAULT")
+            shell.send(b"fine")
+            shell.widget("region_highlight+=('0 1 bold')")
             state = shell.state()
-            equal((state["buffer"], state["postdisplay"], state["highlights"]), (buffer, b"", b"0 1 bold"))
+            equal((state["postdisplay"], state["highlights"]),
+                  (b" fine", b"0 1 bold\n0 4 underline memo=blood-zsh"))
+            if fault == b"enter":
+                shell.widget("export BLOOD_FAULT=enter")
+            else:
+                shell.load_buffer(fault)
+            state = shell.state()
+            equal((state["postdisplay"], state["highlights"]), (b"", b"0 1 bold"))
+            shell.widget("blood_suggest; a=$?; blood_highlight; print -rn -- $a $? > $ZDOTDIR/statuses; "
+                         "others=0")
+            equal(shell.file("statuses"), b"1 1")
+            shell.widget("print -rn -- $(( others > 0 )) > $ZDOTDIR/others")
+            equal(shell.file("others"), b"1")
+            shell.send(b"\x15")
         assert b"GARBAGE" not in shell.output
         shell.exit()
 
 
 def test_refuses_another_zsh_version():
-    script = f"module_path=({ROOT}/build); ZSH_VERSION=5.8; zmodload blood_zsh; print $? $+builtins[blood_suggest]"
-    result = subprocess.run([ZSH, "-f", "-c", script], capture_output=True, timeout=TIMEOUT, check=True)
-    equal(result.stdout, b"1 0\n")
-    assert b"built for zsh" in result.stderr, result.stderr
+    path = shlex.quote(str(ROOT / "build"))
+    out, err = run_script(f"module_path+=({path}); ZSH_VERSION=5.8; zmodload blood_zsh; print $? $+builtins[blood_suggest]")
+    equal(out, b"1 0\n")
+    assert b"built for zsh" in err, err
+
+
+def test_survives_traps_during_calls():
+    with Shell() as shell:
+        shell.run("TRAPUSR1() { x=$(:) }")
+        shell.send(b"echo hi")
+        flag = shell.home / "finished"
+        flag.unlink()
+        (shell.home / "snippet").write_text(
+            "typeset -F SECONDS=0; while (( SECONDS < 1.5 )); do blood_suggest; blood_highlight; done")
+        shell.send(b"\x18e")
+        deadline = time.monotonic() + TIMEOUT
+        while not flag.exists() and time.monotonic() < deadline:
+            os.kill(shell.pid, signal.SIGUSR1)
+            equal(os.waitpid(shell.pid, os.WNOHANG), (0, 0))
+            time.sleep(0.0003)
+        shell.check_shown(b"echo hi")
+        shell.exit()
 
 
 def test_does_not_leak():
-    calls = "repeat %d { blood_suggest; blood_highlight }"
+    def growth_kib(shell, builtin):
+        def resident():
+            return int(subprocess.check_output(["ps", "-o", "rss=", "-p", str(shell.pid)]))
+        shell.widget(f"repeat 2000 {builtin}")
+        before = resident()
+        shell.widget(f"repeat 50000 {builtin}")
+        return resident() - before
 
-    def resident_kib(shell):
-        return int(subprocess.check_output(["ps", "-o", "rss=", "-p", str(shell.pid)]))
-
-    with Shell() as shell:
-        shell.send(b"echo hi")
-        shell.widget(calls % 2000)
-        before = resident_kib(shell)
-        shell.widget(calls % 50000)
-        grown = resident_kib(shell) - before
-        # Losing one 16-byte block per call would already cost over 1500 KiB.
-        assert grown < 1024, f"100000 calls grew zsh by {grown} KiB"
-        shell.check_shown(b"echo hi")
+    # Losing one 16-byte block per call would cost about 780 KiB.
+    for before, buffers in ("", (b"", b"echo hi")), (USE_FAULTY_BLOOD, (b"trap",)):
+        with Shell(before=before) as shell:
+            for buffer in buffers:
+                shell.load_buffer(buffer)
+                shell.widget("region_highlight+=('0 2 bold memo=other')")
+                for builtin in ("blood_suggest", "blood_highlight"):
+                    grown = growth_kib(shell, builtin)
+                    assert grown < 300, f"50000 {builtin} calls on {buffer!r} grew zsh by {grown} KiB"
 
 
 def attempt(name):

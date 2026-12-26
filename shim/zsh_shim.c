@@ -23,11 +23,15 @@ enum {
 /* Marks the region_highlight entries that belong to this module. */
 #define MEMO " memo=blood-zsh"
 
+/* POSTDISPLAY as zsh reported it after our last write. Any other text there is not ours. */
+static char *shown;
+
 typedef int32_t (*blood_export)(const uint8_t *, size_t, uint8_t *, size_t, uint32_t *);
 
 /*
  * ZLE's parameters are special and exist only while a widget runs, so ordinary
- * parameters that share their names never match. This calls gethashnode2 rather
+ * parameters that share their names never match. `private` ones are special too,
+ * but hidden. This calls gethashnode2 rather
  * than paramtab->getnode because zsh is arm64e: it may sign the function
  * pointers it stores, and arm64 code cannot call a signed pointer.
  */
@@ -36,7 +40,7 @@ zle_param(const char *name, int refused_flags)
 {
     Param pm = (Param)gethashnode2(paramtab, name);
 
-    return pm && (pm->node.flags & PM_SPECIAL) && !(pm->node.flags & refused_flags);
+    return pm && (pm->node.flags & PM_SPECIAL) && !(pm->node.flags & (PM_HIDE | refused_flags));
 }
 
 static int
@@ -55,11 +59,22 @@ read_buffer(int *len)
     return unmetafy(dupstring(value ? value : ""), len);
 }
 
-/* `len` bytes of `text` become zsh's: setsparam frees them on the next assignment. */
+/*
+ * Replaces our own text only: other widgets keep part of the user's line in
+ * POSTDISPLAY, as narrow-to-region does. setsparam takes over the new value.
+ */
 static void
 write_postdisplay(char *text, int len)
 {
-    setsparam("POSTDISPLAY", metafy(text, len, META_DUP));
+    char *current = getsparam("POSTDISPLAY");
+    int occupied = current && *current;
+
+    if (occupied && (!shown || strcmp(current, shown)))
+        return;
+    if (occupied || len) /* zsh 5.9 leaks the old value if both are empty */
+        setsparam("POSTDISPLAY", metafy(text, len, META_DUP));
+    zsfree(shown);
+    shown = ztrdup(getsparam("POSTDISPLAY"));
 }
 
 /*
@@ -83,6 +98,8 @@ write_highlights(char *regions, int len)
         *next++ = bicat(line, MEMO);
     }
     *next = NULL;
+    /* zsh 5.9 frees the old memos only when the number of entries changes. */
+    setaparam("region_highlight", (char **)zshcalloc(sizeof(char *)));
     setaparam("region_highlight", entries);
 }
 
@@ -101,18 +118,25 @@ call_blood(blood_export export, const char *in, int in_len, char *out)
     return trap || status != BLOOD_OK || written > SCRATCH_SIZE ? -1 : (int)written;
 }
 
+/*
+ * zsh runs builtins with signals unqueued, so without the queue a user's trap
+ * could run inside an allocation, in zsh or in Blood, and corrupt the heap.
+ */
 static int
 show(blood_export export, void (*write)(char *, int))
 {
     char out[SCRATCH_SIZE], *buffer;
-    int len, written;
+    int len, written, status = NOT_IN_WIDGET;
 
-    if (!in_widget())
-        return NOT_IN_WIDGET;
-    buffer = read_buffer(&len);
-    written = call_blood(export, buffer, len, out);
-    write(out, written < 0 ? 0 : written);
-    return written < 0 ? BLOOD_FAILED : SHOWN;
+    queue_signals();
+    if (in_widget()) {
+        buffer = read_buffer(&len);
+        written = call_blood(export, buffer, len, out);
+        write(out, written < 0 ? 0 : written);
+        status = written < 0 ? BLOOD_FAILED : SHOWN;
+    }
+    unqueue_signals();
+    return status;
 }
 
 static int
@@ -179,8 +203,15 @@ cleanup_(Module m)
     return setfeatureenables(m, &module_features, NULL);
 }
 
+/* dyld keeps this image mapped, so the next load would inherit whatever is not reset here. */
 int
 finish_(UNUSED(Module m))
 {
+    size_t i;
+
+    for (i = 0; i < sizeof(bintab) / sizeof(*bintab); i++)
+        bintab[i].node.flags = 0; /* the `disable` builtin sets DISABLED */
+    zsfree(shown);
+    shown = NULL;
     return 0;
 }

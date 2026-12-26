@@ -34,7 +34,7 @@ zsh -f                      # then, inside it:
 source zsh/blood-zsh.zsh    # type something; `blood-zsh-unload` stops it
 ```
 
-M2 only proves the plumbing: it shows a ` [blood LEN:HASH]` marker after the buffer and underlines the first word.
+M2 only proves the plumbing: it shows a ` [blood LEN:HASH]` marker after the buffer and underlines the first word. Don't load it together with `zsh-autosuggestions`: both use `POSTDISPLAY`, so that plugin's accept keys would insert the marker into your command line.
 
 Pinned versions live in [`toolchain/versions.env`](toolchain/versions.env).
 

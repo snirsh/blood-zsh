@@ -1,14 +1,15 @@
 # blood-zsh: the ZLE glue. Source this file to start; run `blood-zsh-unload` to stop.
-() { (( ${module_path[(Ie)$1]} )) || module_path+=("$1") } "${${(%):-%x}:A:h:h}/build"
-zmodload blood_zsh || return
-autoload -Uz add-zle-hook-widget
+() {
+  emulate -L zsh
+  (( ${module_path[(Ie)$1]} )) || module_path+=("$1")
+  zmodload zsh/zle blood_zsh
+} "${${(%):-%x}:A:h:h}/build" || return
 
-# Runs before every redraw, and stays quiet if the module was unloaded underneath it.
+# Runs before every redraw. Skips a builtin that was unloaded or disabled.
 _blood-zsh-redraw() {
   emulate -L zsh
-  (( $+builtins[blood_suggest] )) || return 0
-  blood_suggest
-  blood_highlight
+  (( $+builtins[blood_suggest] )) && blood_suggest
+  (( $+builtins[blood_highlight] )) && blood_highlight
   return 0
 }
 
@@ -16,6 +17,7 @@ _blood-zsh-redraw() {
 _blood-zsh-finish() { POSTDISPLAY= }
 
 blood-zsh-unload() {
+  emulate -L zsh
   add-zle-hook-widget -d line-pre-redraw _blood-zsh-redraw
   add-zle-hook-widget -d line-finish _blood-zsh-finish
   zle -D _blood-zsh-redraw _blood-zsh-finish
@@ -23,5 +25,10 @@ blood-zsh-unload() {
   unfunction _blood-zsh-redraw _blood-zsh-finish blood-zsh-unload
 }
 
-add-zle-hook-widget line-pre-redraw _blood-zsh-redraw
-add-zle-hook-widget line-finish _blood-zsh-finish
+() {
+  emulate -L zsh
+  # `emulate -c` makes the function keep zsh's own options whatever its caller sets.
+  emulate zsh -c 'autoload -Uz add-zle-hook-widget'
+  add-zle-hook-widget line-pre-redraw _blood-zsh-redraw
+  add-zle-hook-widget line-finish _blood-zsh-finish
+}

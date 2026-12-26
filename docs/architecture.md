@@ -16,8 +16,7 @@ clang -bundle -undefined dynamic_lookup -arch arm64 -DHAVE_CONFIG_H -DMODULE \
 ```
 
 - `--rt-prefix blood_zsh` renames runtime symbols (`blood_zsh_thread_enter`, `blood_zsh_thread_leave`, `blood_zsh_last_trap_code`, ...) so they cannot collide with another Blood library loaded into the same process. Blood adds the `_` itself and refuses a prefix that ends in one.
-- `-undefined dynamic_lookup` accepts any missing symbol, so the script looks up every undefined symbol in the pinned zsh and fails the build if one is absent.
-- The bundle exports only the six module entry points.
+- `-undefined dynamic_lookup` accepts any missing symbol, so the build looks up every undefined symbol in the pinned zsh. It also checks that the bundle exports only the six module entry points. A module that fails either check never replaces the previous build.
 - `workspace.blood` sits at the repository root because Blood searches for it from the current directory upward.
 
 ## zsh module contract
@@ -35,22 +34,24 @@ zsh calls these exported symbols (names end in `_`):
 
 `cleanup_`/`finish_` must undo exactly what `setup_`/`boot_`/`enables_` did, so `zmodload -u` + `zmodload` is idempotent.
 
-The module itself registers only its two builtins. Hooks and widgets belong to `zsh/blood-zsh.zsh`, and `blood-zsh-unload` removes them. After `zmodload -u`, dyld keeps the image mapped: the Blood runtime's exit and fork handlers therefore stay valid, but a rebuilt `blood_zsh.so` needs a new shell.
+The module itself registers only its two builtins. Hooks and widgets belong to `zsh/blood-zsh.zsh`, and `blood-zsh-unload` removes them. After `zmodload -u`, dyld keeps the image mapped: the Blood runtime's exit and fork handlers therefore stay valid, but a rebuilt `blood_zsh.so` needs a new shell. Static data survives too, so `finish_` resets it.
 
 ## Boundary: thin C shim vs pure Blood core
 
-- **C shim (`shim/`)**: module entry points, reading `BUFFER`/`CURSOR`, calling the Blood exports behind the two builtins, writing `POSTDISPLAY` and `region_highlight`, copying bytes between zsh heaps and Blood buffers. No suggestion or highlighting logic.
+- **C shim (`shim/`)**: module entry points, reading `BUFFER`, calling the Blood exports behind the two builtins, writing `POSTDISPLAY` and `region_highlight`, copying bytes between zsh heaps and Blood buffers. No suggestion or highlighting logic.
 - **Blood FFI layer**: `@export` functions only. Translates C buffers to Blood values and back, and converts failures into status codes.
-- **Pure Blood core (`blood/core/`)**: suggestion search and highlighting. No zsh, FFI, or filesystem imports. Tested with `blood test` alone. It is its own package, but `blood check` still accepts `extern service` and `needs { std.sys.Fs }` there, so `scripts/check.sh` enforces the boundary.
+- **Pure Blood core (`blood/core/`)**: suggestion search and highlighting. No zsh, FFI, or filesystem imports. Tested with `blood test` alone. It is its own package, but `blood check` still accepts `extern service` and `needs { std.sys.Fs }` there, so `scripts/check.sh` enforces the boundary with an allowlist of `std` modules.
 
 ### Fast builtins instead of ZLE internals
 
 Rather than depending on brittle `zle.mdh` struct offsets, the module exposes two fast builtins, called from a ~20-line ZLE widget wrapper:
 
 - `blood_highlight`: computes highlight regions and writes them with `setaparam("region_highlight", ...)`. Its entries carry `memo=blood-zsh`, so each call replaces its own and keeps other plugins'.
-- `blood_suggest`: computes the suggestion and writes it with `setsparam("POSTDISPLAY", ...)`.
+- `blood_suggest`: computes the suggestion and writes it with `setsparam("POSTDISPLAY", ...)`. It replaces only text it wrote itself, because widgets such as `narrow-to-region` show part of the user's line there.
 
-This keeps 99% of CPU work in Blood with zero forks, while touching only stable zsh parameter APIs.
+There are no forks, and no ZLE internals: the shim uses zsh's parameter functions plus the flags in `Param`, which tell ZLE's own parameters from a user's variables with the same names.
+
+Both builtins queue signals while they run. zsh runs builtins with signals unqueued, so a user's trap could otherwise fire inside an allocation and corrupt the heap.
 
 | Exit status | Meaning |
 | --- | --- |
@@ -96,14 +97,14 @@ No pointer crosses the boundary with ambiguous ownership. No Blood panic or abor
 
 - Spawn `zsh -f -i` under a PTY, with `HOME` and `ZDOTDIR` pointing at a temporary directory that holds a synthetic history file and a setup script. `-f` skips `.zshrc`, so the test sources the setup script.
 - Send keystrokes, read the rendered screen, and assert on `POSTDISPLAY` / `region_highlight` effects. Expected values are computed independently in Python.
-- `build/fault/blood_zsh.so` links the real shim with `tests/fault/trapping_blood.c`, whose exports trap or refuse while returning garbage, to prove that the shim discards their output.
+- `build/fault/blood_zsh.so` links the real shim with `tests/fault/trapping_blood.c`, whose exports trap, refuse or misreport their output, to prove that the shim discards it.
 - In a UTF-8 locale zsh itself truncates `BUFFER=` at a malformed byte and turns typed ones into `?`, so exact non-UTF-8 bytes are tested under `LC_ALL=C`.
 - Never touch `~/.zshrc` or `~/.zsh_history`.
 - Required cases: M2 buffer read/write round trip and unload/reload idempotence; edge inputs (empty, huge, NUL, non-UTF-8); passive-only security (`$(touch MARKER)` in the buffer must not create `MARKER`, and history is unchanged).
 
 ## Benchmarks
 
-`scripts/bench.sh` measures per-keystroke latency with `$EPOCHREALTIME`, reporting p50/p95/p99 on a shared fixed corpus of 30-50 synthetic commands, comparing this module against the pure-zsh plugins.
+Planned for M4: `scripts/bench.sh` will measure per-keystroke latency with `$EPOCHREALTIME`, reporting p50/p95/p99 on a shared fixed corpus of 30-50 synthetic commands, comparing this module against the pure-zsh plugins.
 
 ## Compiler workarounds
 
