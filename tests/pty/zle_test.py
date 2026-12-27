@@ -207,6 +207,10 @@ class Shell:
         return (self.home / name).read_bytes()
 
     def state(self):
+        seen = -1
+        while seen != len(self.output):  # give ZLE's own redraw a chance: ^Xd would make a burst of the last key
+            seen = len(self.output)
+            self.pump(0.005)
         self.finished(b"\x18d")
         return {name: self.file(name) for name in ("buffer", "postdisplay", "cursor", "highlights", "past")}
 
@@ -495,6 +499,12 @@ def test_accepts_where_zle_runs_inside_functions():
         shell.widget("zle end-of-line -w")
         shell.check_shown(b"echo hi")
         shell.send(b"\x07\x15")
+        # A burst inside recursive-edit ends with a lookup, not with what the outer level shows: here, nothing.
+        shell.type(b"echo hi", b"\x18c")
+        shell.check_shown(b"echo hi", b"")
+        shell.type(b"\x18g", b"x\x7f")
+        shell.check_shown(b"echo hi")
+        shell.send(b"\x07\x15")
         # However much an inner level showed, the outer one's suggestion comes back, and is still the glue's.
         shell.run("ZSH_AUTOSUGGEST_ACCEPT_WIDGETS+=(minibuffer); autoload -Uz read-from-minibuffer; "
                   "minibuffer() { read-from-minibuffer 'ASK> ' }; zle -N minibuffer; bindkey '^Xm' minibuffer")
@@ -567,6 +577,14 @@ def test_accepts_only_what_could_be_seen():
         shell.type(b"echo", b"")
         shell.settle(b"\x12echo hi")
         shell.settle(b"\x12")  # the older entry, `echo hi`, which lies along the hidden suggestion
+        shell.settle(b"\x18s")  # turns round, which leaves the cursor at the end of the match
+        shell.send(b"\x05\x05")
+        shell.check_shown(b"echo hi", cursor=7)
+        shell.send(b"\x15")
+        shell.run(":")
+        shell.type(b"echo", b"")
+        shell.settle(b"\x12echo hi")
+        shell.settle(b"\x12")
         shell.screen_after(b"\x18x", b"hi\r\n")  # and not `hi there everyone`
 
 
@@ -597,7 +615,8 @@ def test_every_history_widget_hides_the_suggestion():
         history-beginning-search-backward history-beginning-search-forward-end history-beginning-search-backward-end
         history-substring-search-up history-substring-search-down up-line-or-beginning-search
         down-line-or-beginning-search up-line-or-history down-line-or-history accept-line copy-earlier-word""".split()
-    with Shell(before="recall() { BUFFER='echo hi' }") as shell:
+    # The user's own redraw hook runs first, and must not pass for the last widget.
+    with Shell(before="recall() { BUFFER='echo hi' }; own() { : }; zle -N zle-line-pre-redraw own") as shell:
         for name in names + ["no-history-widget"]:
             shell.run(f"zle -N {name} recall; bindkey '^Xh' {name}; zle -A .accept-line accept-line")
             shell.widget(f"zle -N {name} recall")
@@ -657,7 +676,10 @@ def test_completion_menus_hide_the_suggestion():
         shell.send(b"\0")
         shell.check_shown(b"cd Documents/", b"new && ls")
         shell.send(b"\x15")
-        # What zsh treats specially is still a completion widget: in a menu, ^Xn goes on to the next tag.
+        # What zsh and compinit treat specially is still a completion widget: compdump saves those, and in
+        # a menu, ^Xn goes on to the next tag.
+        shell.run("compdump")
+        assert b"\nzle -C _complete_help .complete-word _complete_help\n" in shell.file("dump")
         shell.run("tags() {}; compdef '_alternative \"a:a:(Dx Dy)\" \"b:b:(Dp Dq)\"' tags; "
                   "zstyle ':completion:*:*:tags:*' tag-order a b")
         shell.settle(b"tags D\t")
@@ -668,9 +690,19 @@ def test_completion_menus_hide_the_suggestion():
         equal(shell.state()["buffer"].rstrip(), b"tags Dp")
         shell.send(b"\x15")
         shell.screen_after(b"\x04", b"use 'exit' to exit")
-        shell.settle(b"cd D\t")
-        shell.send(b"\x07\x15")
-        shell.run(f"blood-zsh-unload; print -rn -- ${{(M)${{(k)functions}}:#*blood*}} $widgets[expand-or-complete] > $ZDOTDIR/left")
+        # A trap can unload everything while the menu is open. The key that ends the menu then finds it gone.
+        shell.run("TRAPUSR1() { blood-zsh-unload; : > $ZDOTDIR/unloaded }")
+        shell.type(b"cd Do", b"")
+        shell.settle(b"\t")
+        shell.settle(b"\t")
+        os.kill(shell.pid, signal.SIGUSR1)
+        shell.wait((shell.home / "unloaded").exists, "the trap")
+        shell.send(b"\n")
+        state = shell.state()
+        equal((state["buffer"], state["postdisplay"], state["highlights"]), (b"cd Documents/", b"", b""))
+        assert b"not found" not in shell.output, shell.output
+        shell.send(b"\x15")
+        shell.run("print -rn -- ${(M)${(k)functions}:#*blood*} $widgets[expand-or-complete] > $ZDOTDIR/left")
         equal(shell.file("left"), b"completion:.expand-or-complete:_main_complete")
 
 
