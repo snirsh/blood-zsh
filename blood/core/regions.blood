@@ -1,0 +1,61 @@
+namespace blood_zsh.core
+
+/// A styled part of a text, in bytes.
+@derive(Copy, Eq, Show)
+pub struct Region {
+    from: u64
+    to: u64
+    style: Style
+}
+
+/// Appends a `START END SPEC` line for each region that shows something. Offsets count ZLE's characters
+/// from byte `hidden` of the line, where the buffer starts. Regions outside of `visible` are left out.
+priv fn write_regions(regions: Vec<Region>, hidden: u64, visible: (u64, u64), chars: Characters, settings: [u8], mut out: std.bytes.Bytes) {
+    for r in regions {
+        if r.to <= visible.0 || r.from >= visible.1 { continue }
+        let from = chars.before(std.num.max(r.from, hidden)) - chars.before(hidden)
+        let to = chars.before(r.to) - chars.before(hidden)
+        if from == to { continue }
+        write_region(from, to, spec_of(r.style, settings), mut out)
+    }
+}
+
+priv fn write_region(from: u64, to: u64, spec: str, mut out: std.bytes.Bytes) {
+    // A line break in the user's style would look like the next region.
+    if spec.is_empty() || spec.contains("\n") { return }
+    out.push_u64(from)
+    out.push_byte(' ')
+    out.push_u64(to)
+    out.push_byte(' ')
+    out.push_str(spec)
+    out.push_byte('\n')
+}
+
+/// How many characters come before each byte of a line.
+pub struct Characters {
+    /// Empty if every byte is a character.
+    priv counts: Vec<u32>
+    priv len: u64
+}
+
+/// `lengths` is the shell's answer to `Characters`.
+pub fn Characters.new(len: u64, lengths: [u8]) -> Characters {
+    let counts: Vec<u32> = []
+    if !lengths.is_empty() {
+        for number in 0..lengths.len() { for _ in 0..lengths[number] { counts.push(number.to_u32()) } }
+        counts.push(lengths.len().to_u32())
+    }
+    Characters { counts, len }
+}
+
+/// How many characters start before byte `at`, which may lie behind the end of the line.
+pub fn Characters.before(c: Characters, at: u64) -> u64 {
+    let at = std.num.min(at, c.len)
+    if c.counts.is_empty() { at } else { c.counts[at].to_u64() }
+}
+
+/// The byte at which the character number `count` starts, or the end of the line.
+pub fn Characters.byte_of(c: Characters, count: u64) -> u64 {
+    let at = if c.counts.is_empty() { count } else { std.slice.partition_point(c.counts, { n => n.to_u64() < count }) }
+    std.num.min(at, c.len)
+}

@@ -42,3 +42,6 @@ jobs:
 
       - name: test (PTY)
         run: scripts/test.sh
+
+      - name: conformance (the original's own test cases, and fixed and random lines)
+        run: scripts/conformance.sh

@@ -1,0 +1,197 @@
+namespace blood_zsh.core
+
+/// What the shell has said so far. A question without an answer is noted, and the caller goes on with
+/// a guess, so that one round can collect as many questions as possible.
+pub struct Shell {
+    facts: Facts
+    settings: Settings
+}
+
+/// What a name means in command position.
+@derive(Copy, Eq, Show)
+priv enum Meaning { Unknown, Alias, GlobalAlias, SuffixAlias, Reserved, Function, Builtin, Command }
+
+/// The fact, or `None` after noting the question.
+priv fn ask(facts: Facts, question: Question, text: [u8], mut questions: Questions) -> Option<u64> {
+    let known = facts.find(question, text)
+    if known.is_none() { questions.add(question, text) }
+    known
+}
+
+pub fn Shell.ask(shell: Shell, question: Question, text: [u8], mut found: Found) -> Option<u64> {
+    ask(shell.facts, question, text, mut found.questions)
+}
+
+pub fn Facts.answer_or_empty(facts: Facts, fact: Option<u64>) -> [u8] {
+    if fact is .Some(number) { facts.answer(number) } else { b"" }
+}
+
+/// Whether the shell gives any answer but an empty one. Until it is known, it's a no.
+pub fn Shell.holds(shell: Shell, question: Question, text: [u8], mut found: Found) -> bool {
+    !shell.facts.answer_or_empty(shell.ask(question, text, mut found)).is_empty()
+}
+
+/// `Type` or `TypeUnaliased` of a name; `None` if it is not known yet.
+pub fn Shell.meaning(shell: Shell, question: Question, name: [u8], mut found: Found) -> Option<Meaning> {
+    let fact = shell.ask(question, name, mut found)?
+    .Some(match std.bytes.to_str(shell.facts.answer(fact)) ?? "" {
+        "alias" => .Alias,
+        "global alias" => .GlobalAlias,
+        "suffix alias" => .SuffixAlias,
+        "reserved" => .Reserved,
+        "function" => .Function,
+        "builtin" => .Builtin,
+        "command" => .Command,
+        _ => .Unknown,
+    })
+}
+
+/// What a word becomes without `~`, `=` and quotes.
+@derive(Copy)
+priv enum Expansion {
+    Same
+    Fact(u64)
+    Open
+}
+
+pub fn Shell.expand(shell: Shell, word: [u8], mut found: Found) -> Expansion {
+    let first = byte(word, 0)
+    if first != '~' && first != '=' && !std.slice.any(word, { c => is_quoting(c) }) { return .Same }
+    if shell.ask(.Expansion, word, mut found) is .Some(fact) { .Fact(fact) } else { .Open }
+}
+
+priv fn is_quoting(c: u8) -> bool {
+    match c {
+        '\\' | '\'' | '"' | '$' | '`' => true,
+        _ => false,
+    }
+}
+
+pub fn Shell.expanded(shell: Shell, expansion: Expansion, word: [u8]) -> [u8] {
+    match expansion {
+        .Fact(fact) => shell.facts.answer(fact),
+        .Same | .Open => word,
+    }
+}
+
+/// What the user has set, and what ZLE is doing.
+@derive(Copy)
+pub struct Settings {
+    auto_cd: bool
+    equals: bool
+    glob_assign: bool
+    /// Whether `}` closes a block without a `;` before it.
+    ends_blocks_anywhere: bool
+    interactive_comments: bool
+    multi_func_def: bool
+    multios: bool
+    rc_quotes: bool
+    /// `$histchars`: what starts a history expansion, a quick substitution and a comment; 0 for none.
+    bang: u8
+    hat: u8
+    hash: u8
+    /// The user has finished the line, so its last word is not the start of a path any more.
+    is_finished: bool
+    /// At the prompts of `select` and `vared`, the line holds no commands.
+    is_command_line: bool
+    max_length: Option<u64>
+    /// Where the cursor is, in characters of the buffer, and the size of the screen.
+    cursor: u64
+    rows: u64
+    columns: u64
+    styles: Option<u64>
+    blacklist: Option<u64>
+}
+
+const OPTIONS: str =
+    "autocd equals globassign ignorebraces ignoreclosebraces interactivecomments multifuncdef multios rcquotes"
+
+pub fn Settings.read(facts: Facts, mut questions: Questions) -> Settings {
+    let options = ask(facts, .Options, OPTIONS, mut questions)
+    let history = ask(facts, .Value, b"histchars", mut questions)
+    let widget = ask(facts, .Value, b"WIDGET", mut questions)
+    let context = ask(facts, .Value, b"CONTEXT", mut questions)
+    let max_length = ask(facts, .Value, b"ZSH_HIGHLIGHT_MAXLENGTH", mut questions)
+    let cursor = ask(facts, .Value, b"CURSOR", mut questions)
+    let rows = ask(facts, .Value, b"LINES", mut questions)
+    let columns = ask(facts, .Value, b"COLUMNS", mut questions)
+    let on = facts.answer_or_empty(options)
+    let chars = facts.value(history)
+    Settings {
+        auto_cd: byte(on, 0) == '1',
+        equals: byte(on, 1) == '1',
+        glob_assign: byte(on, 2) == '1',
+        ends_blocks_anywhere: byte(on, 3) != '1' && byte(on, 4) != '1',
+        interactive_comments: byte(on, 5) == '1',
+        multi_func_def: byte(on, 6) == '1',
+        multios: byte(on, 7) == '1',
+        rc_quotes: byte(on, 8) == '1',
+        bang: byte(chars, 0),
+        hat: byte(chars, 1),
+        hash: byte(chars, 2),
+        is_finished: facts.value(widget).eq(b"zle-line-finish"),
+        is_command_line: !facts.value(context).eq(b"select") && !facts.value(context).eq(b"vared"),
+        max_length: limit(facts.value(max_length)),
+        cursor: number(facts.value(cursor)) ?? 0,
+        rows: number(facts.value(rows)) ?? 0,
+        columns: number(facts.value(columns)) ?? 0,
+        styles: ask(facts, .Value, b"ZSH_HIGHLIGHT_STYLES", mut questions),
+        blacklist: ask(facts, .Value, b"ZSH_HIGHLIGHT_DIRS_BLACKLIST", mut questions),
+    }
+}
+
+/// Whether to highlight a buffer of `len` characters at all.
+pub fn Settings.allow(s: Settings, len: u64) -> bool {
+    s.is_command_line && len <= (s.max_length ?? len)
+}
+
+/// How many rows above the cursor and below it get regions at least. ZLE also draws the line without
+/// asking for new ones, such as when the window grows.
+const MARGIN: u64 = 100
+
+/// From where to where the line can be on the screen, in bytes. ZLE compares each character that it draws
+/// with each region, so regions for more than that would make every key slow in a long buffer.
+pub fn Settings.visible(s: Settings, line: [u8], hidden: u64, chars: Characters) -> (u64, u64) {
+    if s.columns == 0 { return (hidden, line.len()) }
+    let starts: Vec<u64> = [hidden]
+    let width: u64 = 0
+    for at in hidden..line.len() {
+        if line[at] == '\n' {
+            starts.push(at + 1)
+            width = 0
+        } else if line[at] < 128 {
+            if width == s.columns {
+                starts.push(at)
+                width = 0
+            }
+            width += 1
+        }
+        // Other characters may take no column. If they do, this counts too few rows and keeps more regions.
+    }
+    let margin = std.num.max(s.rows, MARGIN)
+    let cursor = chars.byte_of(chars.before(hidden) + s.cursor)
+    let next = std.slice.partition_point(starts, { start => start <= cursor })
+    let first = if next > margin { starts[next - 1 - margin] } else { hidden }
+    (first, if next + margin < starts.len() { starts[next + margin] } else { line.len() })
+}
+
+/// The value of a scalar parameter, or the first of an array's.
+pub fn Facts.value(facts: Facts, fact: Option<u64>) -> [u8] {
+    let at: u64 = 0
+    next_field(facts.answer_or_empty(fact), mut at) ?? b""
+}
+
+priv fn number(digits: [u8]) -> Option<u64> {
+    (try std.num.parse_u64(std.bytes.to_str(digits) ?? "")).ok()
+}
+
+/// `ZSH_HIGHLIGHT_MAXLENGTH`; `None` if it is empty or too large for a number. The shell would take what
+/// is no number for arithmetic, which can run code. Here that is a limit of 0, so that the mistake shows.
+priv fn limit(value: [u8]) -> Option<u64> {
+    let text = std.bytes.trim_ascii(value)
+    let digits = text[..std.bytes.find_byte(text, 0, text.len(), '.')]
+    if std.slice.all(digits, { c => is_digit(c) }) { number(digits) } else { .Some(0) }
+}
+
+/// Whether `c` is the character that the user chose for this in `histchars`.
+priv fn is(c: u8, chosen: u8) -> bool { chosen != 0 && c == chosen }

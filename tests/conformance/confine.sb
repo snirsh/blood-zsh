@@ -1,0 +1,13 @@
+(version 1)
+(allow default)
+; Test code from the archive runs under this profile: it may write only below TMP, may not use the
+; network, and may signal only itself, its children and others in the sandbox.
+(deny network*)
+(deny file-write*)
+(allow file-write* (subpath (param "TMP")) (literal "/dev/null") (literal "/dev/tty") (literal "/dev/zero")
+       (regex #"^/dev/ttys[0-9]+$") (regex #"^/dev/fd/"))
+(deny signal)
+(allow signal (target self) (target children) (target same-sandbox))
+; No case can read the user's own files. The one exception is the checkout under test.
+(deny file-read-data (subpath (param "REALHOME")))
+(allow file-read-data (subpath (param "CHECKOUT")))

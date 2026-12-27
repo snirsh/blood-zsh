@@ -1,0 +1,268 @@
+namespace blood_zsh.core
+
+/// Where the current word is, and what matters about it for its parts.
+@derive(Copy)
+pub struct Place {
+    /// Where the list's text starts in the line, and where the word is in that text.
+    base: u64
+    from: u64
+    to: u64
+    /// The length of the text, and whether the line ends with it.
+    len: u64
+    is_last: bool
+    /// Whether the word is the target of a redirection, and one such as `>&`.
+    redirected: bool
+    after_fd_operator: bool
+    /// Whether `*` and the like are patterns here.
+    globs: bool
+    in_alias: bool
+    depth: u64
+}
+
+/// Whether the line ends after this many bytes of the word.
+pub fn Place.is_end(place: Place, len: u64) -> bool { place.is_last && place.from + len == place.len }
+
+/// A redirection operator, maybe after a file descriptor: not `<(`, `>(` or a pattern such as `<1-9>`.
+priv fn is_redirection(word: [u8]) -> bool {
+    let at: u64 = 0
+    while at < word.len() && word[at] == '0' { at += 1 }
+    if at < word.len() && is_digit(word[at]) { at += 1 }
+    let operator = byte(word, at)
+    if operator != '<' && operator != '>' || at == 0 && byte(word, 1) == '(' { return false }
+    let open = std.bytes.find_byte(word, 0, word.len(), '<')
+    let dash = std.bytes.find_byte(word, open, word.len(), '-')
+    std.bytes.find_byte(word, dash, word.len(), '>') == word.len()
+}
+
+/// A name in braces, as in `{fd}>file`. The original takes its pattern for a name as one for files.
+priv fn is_named_fd(word: [u8]) -> bool {
+    let len = word.len()
+    if len < 4 || word[0] != '{' || word[len - 1] != '}' { return false }
+    is_name_start(word[1]) && is_name(word[2]) || len == 4 && is_digit(word[1]) && word[2] == '+'
+}
+
+priv fn ends_with_fd_operator(word: [u8]) -> bool { word.ends_with(b"<&") || word.ends_with(b">&") }
+
+/// The name in `$name` or `${name}`, if that is all of the word.
+priv fn parameter_name(word: [u8]) -> Option<[u8]> {
+    if byte(word, 0) != '$' { return .None }
+    let is_braced = byte(word, 1) == '{' && word[word.len() - 1] == '}'
+    let name = if is_braced { word[2..word.len() - 1] } else { word[1..] }
+    if name.is_empty() || name_len(name, 0) != name.len() { return .None }
+    .Some(name)
+}
+
+/// The length of the parameter name or number at `at`.
+priv fn name_len(text: [u8], at: u64) -> u64 {
+    let is_number = is_digit(byte(text, at))
+    let end = at
+    while end < text.len() && (if is_number { is_digit(text[end]) } else { is_name(text[end]) }) { end += 1 }
+    end - at
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn is_name_start(c: u8) -> bool { c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' }
+
+priv fn is_name(c: u8) -> bool { is_name_start(c) || is_digit(c) }
+
+priv fn is_separator(word: [u8]) -> bool {
+    match keyword(word) {
+        "|" | "||" | ";" | "&" | "&&" | "\n" | "|&" | "&!" | "&|" => true,
+        _ => false,
+    }
+}
+
+priv fn is_and_or(word: [u8]) -> bool { word.eq(b"&&") || word.eq(b"||") }
+
+/// Whether a command follows this word if it is in command position itself.
+priv fn opens_command(word: [u8]) -> bool {
+    match keyword(word) {
+        "{" | "(" | "()" | "while" | "until" | "if" | "then" | "elif" | "else" | "do" | "time" | "coproc" | "!" => true,
+        _ => false,
+    }
+}
+
+priv fn command_word(shell: Shell, word: [u8], place: Place, mut list: List, mut found: Found) -> Outcome {
+    if std.slice.find_index(PRECOMMANDS, { p => word.eq(p.name) }) is .Some(number) {
+        if shell.meaning(.Type, word, mut found) != .Some(.Unknown) {
+            list.precommand = number
+            // `exec >file` and `env | grep x` have no command.
+            list.next = Expect { command: true, option: true, argument: word.eq(b"exec") || word.eq(b"env") }
+            return .Mark(.Precommand)
+        }
+    }
+    let .Some(meaning) = list.meaning else { return .Mark(.Command) }
+    match meaning {
+        .Reserved => .Mark(reserved_word(word, mut list)),
+        .SuffixAlias => .Mark(.SuffixAlias),
+        .GlobalAlias => .Mark(.GlobalAlias),
+        .Alias => .Mark(.Unknown),
+        .Builtin => {
+            if word.eq(b"[") { list.frames.push(.Square) }
+            .Mark(.Builtin)
+        }
+        .Function => .Mark(.Function),
+        .Command => .Mark(.Command),
+        .Unknown => {
+            if list.parameter == 0 && other_command(shell, word, place, mut list, mut found) is .Some(outcome) {
+                return outcome
+            }
+            .Mark(path_style(shell, word, true, place, mut found) ?? .Unknown)
+        }
+    }
+}
+
+/// Handles what stands where a command does without being one: an assignment, `!!`, `((` or a bracket.
+priv fn other_command(shell: Shell, word: [u8], place: Place, mut list: List, mut found: Found) -> Option<Outcome> {
+    if is_assignment(shell, word, mut found) {
+        list.mark(.Assign, mut found)
+        list.assigned = true
+        let value = std.bytes.find_byte(word, 0, word.len(), '=') + 1
+        if byte(word, value) == '(' {
+            list.in_array = true
+            list.mark_part(list.from + value, list.from + value + 1, .Reserved, mut found)
+            return .Some(.Done)
+        }
+        list.next.command = true
+        if value < word.len() {
+            let first = found.regions.len()
+            let place = Place { globs: shell.settings.glob_assign, ..place }
+            highlight_argument(shell, word, value, true, place, mut found)
+            list.settle(first, mut found)
+        }
+        return .Some(.Done)
+    }
+    if is(word[0], shell.settings.bang) && word.len() > 1 || is(word[0], shell.settings.hat) {
+        return .Some(.Mark(.HistoryExpansion))
+    }
+    if !list.assigned && word.starts_with(b"((") {
+        list.mark_part(list.from, list.from + 2, .Reserved, mut found)
+        if word.ends_with(b"))") { list.mark_part(list.to - 2, list.to, .Reserved, mut found) }
+        return .Some(.Done)
+    }
+    if word.eq(b"()") { return .Some(.Mark(.Reserved)) }
+    if !list.assigned && word.eq(b"(") {
+        list.frames.push(.Round)
+        return .Some(.Mark(.Reserved))
+    }
+    if word.eq(b")") { return .Some(list.close_round()) }
+    .None
+}
+
+/// Whether the word is `name=...`, `name[...]=...` or `1=...`, or the same with `+=`.
+priv fn is_assignment(shell: Shell, word: [u8], mut found: Found) -> bool {
+    if !has(word, '=') { return false }
+    let at = name_len(word, 0)
+    if is_digit(word[0]) { return is_assignment_operator(word, at) }
+    // Which letters there are beyond ASCII is up to the locale.
+    if byte(word, at) >= 128 { at = shell.facts.answer_or_empty(shell.ask(.Name, word, mut found)).len() }
+    if at == 0 { return false }
+    if is_assignment_operator(word, at) { return true }
+    if byte(word, at) != '[' { return false }
+    for end in at + 1..word.len() { if word[end] == ']' && is_assignment_operator(word, end + 1) { return true } }
+    false
+}
+
+priv fn is_assignment_operator(word: [u8], at: u64) -> bool {
+    byte(word, at) == '=' || byte(word, at) == '+' && byte(word, at + 1) == '='
+}
+
+/// Opens or closes what a reserved word does.
+priv fn reserved_word(word: [u8], mut list: List) -> Style {
+    let style: Style = match keyword(word) {
+        "time" | "nocorrect" => {
+            list.next.argument = false
+            list.next.command = true
+            .Reserved
+        }
+        "{" => list.open(.Curly),
+        "}" => {
+            let style = list.close(.Curly, .Reserved)
+            if style == .Reserved { list.next.always = true }
+            style
+        }
+        "[[" => list.open(.Test),
+        "do" => list.open(.Do),
+        "done" => list.close(.Do, .Reserved),
+        "if" => {
+            list.frames.push(.If)
+            list.open(.Condition)
+        }
+        "then" => list.close(.Condition, .Reserved),
+        "elif" => if list.is_inside(.If) { list.open(.Condition) } else { .Unknown },
+        "else" => if list.is_inside(.If) { .Reserved } else { .Unknown },
+        "fi" => list.close(.If, .Reserved),
+        "foreach" => list.open(.Foreach),
+        "end" => list.close(.Foreach, .Reserved),
+        "repeat" => {
+            // The count is passed over like the target of a redirection. After it comes `;` or, in the
+            // short form, a command.
+            list.stalled = 2
+            list.expect = Expect { command: true, argument: true }
+            .Reserved
+        }
+        "!" => if list.expect.pipeline { .Reserved } else { .Unknown },
+        _ => .Reserved,
+    }
+    if list.assigned { .Unknown } else { style }
+}
+
+pub fn List.open(mut list: List, frame: Frame) -> Style {
+    list.frames.push(frame)
+    .Reserved
+}
+
+/// Handles a `)` that ends either the substitution that the list is in or a subshell.
+pub fn List.close_round(mut list: List) -> Outcome {
+    if list.close(.Substitution, .Reserved) == .Reserved { return .Close }
+    .Mark(list.close(.Round, .Reserved))
+}
+
+/// Handles a word that is not in command position.
+priv fn argument_word(shell: Shell, word: [u8], place: Place, mut list: List, mut found: Found) -> Outcome {
+    let is_misplaced = place.redirected || list.in_array
+    match keyword(word) {
+        ")" => {
+            if list.in_array {
+                list.mark(.Assign, mut found)
+                list.mark(.Reserved, mut found)
+                list.in_array = false
+                list.next.command = true
+                return .Done
+            }
+            return if place.redirected { .Mark(.Unknown) } else { list.close_round() }
+        }
+        "()" => {
+            // Most likely a function definition.
+            if is_misplaced { return .Mark(.Unknown) }
+            if shell.settings.multi_func_def {
+                list.next.command = true
+                list.next.pipeline = true
+            }
+            return .Mark(.Reserved)
+        }
+        "}" if shell.settings.ends_blocks_anywhere => {
+            if is_misplaced { return .Mark(.Unknown) }
+            let style = list.close(.Curly, .Reserved)
+            if style == .Reserved { list.next.always = true }
+            return .Mark(style)
+        }
+        _ => {}
+    }
+    if is(byte(word, 0), shell.settings.bang) && word.len() > 1 { return .Mark(.HistoryExpansion) }
+    if word.eq(b"]]") && list.close(.Test, .Reserved) == .Reserved { return .Mark(.Reserved) }
+    if word.eq(b"]") && list.close(.Square, .Builtin) == .Builtin { return .Mark(.Builtin) }
+    let first = found.regions.len()
+    highlight_argument(shell, word, 0, list.stalled != 1, place, mut found)
+    list.settle(first, mut found)
+    .Done
+}
+
+/// Takes back the regions from number `first` on if the word they are for comes from an alias or a
+/// parameter.
+pub fn List.settle(mut list: List, first: u64, mut found: Found) {
+    if !list.is_expanding() { return }
+    for at in first..found.regions.len() { let _ = list.hides(found.regions[at].style) }
+    found.regions.truncate(first)
+}

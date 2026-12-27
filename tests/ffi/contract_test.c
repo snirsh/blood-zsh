@@ -7,7 +7,8 @@
 #include <stdio.h>
 #include <string.h>
 
-/* Calls an export on `in`; blood_zsh_suggest searches a fixed page of history. */
+/* Calls an export on `in`. blood_zsh_suggest searches a fixed page of history, and blood_zsh_highlight
+ * knows what learn_facts has found out. */
 typedef int32_t (*call)(const uint8_t *in, size_t len, uint8_t *out, size_t cap, uint32_t *written);
 
 static const uint8_t history[] = "ls\0a tail\0a longer tail";
@@ -18,6 +19,15 @@ suggest(const uint8_t *in, size_t len, uint8_t *out, size_t cap, uint32_t *writt
     uint64_t at = 0;
 
     return blood_zsh_suggest(in, len, history, sizeof history, &at, out, cap, written);
+}
+
+static uint8_t facts[4096];
+static size_t facts_len;
+
+static int32_t
+highlight(const uint8_t *in, size_t len, uint8_t *out, size_t cap, uint32_t *written)
+{
+    return blood_zsh_highlight(in, len, 0, facts, facts_len, out, cap, written);
 }
 
 static int failures;
@@ -54,7 +64,38 @@ check_export(const char *name, call export, const char *expected, int32_t empty_
     check(status == empty_status && !written && !blood_zsh_last_trap_code(), name,
           "recovers, and accepts an empty buffer");
     status = export(in, 1, out, 3, &written);
-    check(status == 2 && !written && !blood_zsh_last_trap_code(), name, "refuses a short output buffer");
+    check(status == 2 && written == strlen(expected) && !blood_zsh_last_trap_code(), name,
+          "says how large an output buffer it needs");
+}
+
+/* The command `a` is one word. Every other question about it gets an empty answer. */
+static void
+learn_facts(void)
+{
+    const char *name = "blood_zsh_highlight";
+    uint8_t out[1024];
+    uint32_t written = 0, len;
+    size_t at, size;
+    int rounds = 0;
+
+    while (highlight((const uint8_t *)"a", 1, out, sizeof out, &written) == 4 && rounds++ < 10)
+        for (at = 0; at < written; at += size) {
+            memcpy(&len, out + at + 1, sizeof len);
+            size = 1 + sizeof len + len;
+            check(size <= written - at && facts_len + size + 9 <= sizeof facts, name, "asks whole questions");
+            memcpy(facts + facts_len, out + at, size);
+            facts_len += size;
+            memcpy(facts + facts_len, "\5\0\0\0\1\0\0\0a", 9);
+            if (out[at] != 'w')
+                memset(facts + facts_len, 0, 4);
+            facts_len += out[at] == 'w' ? 9 : 4;
+        }
+    check(rounds > 0 && rounds < 10, name, "asks for facts until it has them");
+    facts[facts_len] = 't';
+    facts_len++;
+    check(highlight((const uint8_t *)"a", 1, out, sizeof out, &written) == 5 && !written, name,
+          "refuses facts that end too early");
+    facts_len--;
 }
 
 static void
@@ -87,7 +128,8 @@ main(void)
 {
     check(!blood_zsh_thread_enter(), "blood_zsh_thread_enter", "succeeds");
     check_export("blood_zsh_suggest", suggest, " tail", 3);
-    check_export("blood_zsh_highlight", blood_zsh_highlight, "0 1 underline\n", 1);
+    learn_facts();
+    check_export("blood_zsh_highlight", highlight, "0 1 fg=red,bold\n", 1);
     check_pages();
     blood_zsh_thread_leave();
     if (!failures)

@@ -1,0 +1,177 @@
+namespace blood_zsh.core
+
+/// What the highlighter can ask about a text. A list in an answer is a sequence of fields.
+@derive(Copy, Eq, Show)
+pub enum Question {
+    /// The text's words, as `${(z)text}` splits them; comments stay whole if the user has them on.
+    Words
+    /// What the text is as a command: `alias`, `global alias`, `suffix alias`, `reserved`, `function`,
+    /// `builtin`, `command` or `none`.
+    Type
+    /// The same if aliases and global aliases don't count.
+    TypeUnaliased
+    /// What an ordinary alias stands for.
+    Alias
+    /// Not empty if the text is a global alias.
+    GlobalAlias
+    /// The words that `$text` stands for, after a first field that is there only if the shell may look:
+    /// the answer for a special parameter is empty.
+    Parameter
+    /// `${(Q)${~text}}`: the text without `~`, `=` and quotes, but with nothing executed.
+    Expansion
+    /// Letters for a file of this name: `e` it exists, `d` it is a directory, `x` it can be executed.
+    File
+    /// Not empty if the name of any file starts with the text.
+    Prefix
+    /// The same for directories and files that can be executed.
+    CommandPrefix
+    /// `1` or `0` for each option in a list of names with spaces between.
+    Options
+    /// The value of a parameter that this package itself names, special or not: a scalar as one field,
+    /// an array as many, and an association as keys and values by turns.
+    Value
+    /// The length in bytes of each character in the text, as one byte each, or nothing if all have one.
+    Characters
+    /// The start of the text, as far as it can be the name of a parameter.
+    Name
+}
+
+/// The answered questions, as views into the bytes that `parse` read.
+pub struct Facts {
+    priv list: Vec<Fact>
+    priv numbers: Index
+}
+
+@derive(Copy)
+priv struct Fact {
+    letter: u8
+    text: [u8]
+    answer: [u8]
+}
+
+/// Reads records of a question's letter, its text and the answer. Each of the two is a field: a length
+/// (32 bits, little-endian) and as many bytes, whatever they are.
+pub fn Facts.parse(data: [u8]) -> Facts fails { std.Malformed } {
+    let facts = Facts { list: [], numbers: Index { numbers: Map.new() } }
+    let at: u64 = 0
+    while at < data.len() {
+        let .Some(fact) = next_fact(data, mut at) else { fail std.Malformed { at } }
+        facts.numbers.insert(hash_of(fact.letter, fact.text), facts.list.len())
+        facts.list.push(fact)
+    }
+    facts
+}
+
+priv fn next_fact(data: [u8], mut at: u64) -> Option<Fact> {
+    let letter = data[at]
+    at += 1
+    let text = next_field(data, mut at)?
+    let answer = next_field(data, mut at)?
+    .Some(Fact { letter, text, answer })
+}
+
+/// The field at `at`, or `None` if `data` ends before it does.
+priv fn next_field(data: [u8], mut at: u64) -> Option<[u8]> {
+    if data.len() - at < 4 { return .None }
+    let from = at + 4
+    let len = std.bytes.load_u32_le(data, at).to_u64()
+    if data.len() - from < len { return .None }
+    at = from + len
+    .Some(data[from..at])
+}
+
+/// The number of the fact that answers this question.
+///
+/// It is a number and not the answer because the checker ties a view that a call returns to every
+/// argument of the call, so the answer to a question built in a local buffer could not leave its block.
+pub fn Facts.find(f: Facts, question: Question, text: [u8]) -> Option<u64> {
+    let letter = question.letter()
+    f.numbers.find(hash_of(letter, text)) { n => f.list[n].letter == letter && f.list[n].text.eq(text) }
+}
+
+pub fn Facts.answer(f: Facts, fact: u64) -> [u8] { f.list[fact].answer }
+
+/// The fields of an answer, last one first so that `pop` takes them in order; none for no fact.
+pub fn Facts.fields(f: Facts, fact: Option<u64>) -> Vec<[u8]> {
+    let fields: Vec<[u8]> = []
+    if fact is .Some(number) {
+        let answer = f.answer(number)
+        let at: u64 = 0
+        while next_field(answer, mut at) is .Some(field) { fields.push(field) }
+        fields.reverse()
+    }
+    fields
+}
+
+/// The questions still open, each once, as `Facts.parse` reads them but without the answers.
+pub struct Questions {
+    pub wire: std.bytes.Bytes
+    /// Whether there is one that does not ask for the start of a file name.
+    pub are_urgent: bool
+    priv texts: Vec<(u8, u64, u64)>
+    priv numbers: Index
+}
+
+pub fn Questions.new() -> Questions {
+    Questions { wire: std.bytes.Bytes.new(), are_urgent: false, texts: [], numbers: Index { numbers: Map.new() } }
+}
+
+pub fn Questions.len(q: Questions) -> u64 { q.texts.len() }
+
+pub fn Questions.is_empty(q: Questions) -> bool { q.texts.is_empty() }
+
+pub fn Questions.add(mut q: Questions, question: Question, text: [u8]) {
+    let letter = question.letter()
+    let hash = hash_of(letter, text)
+    let asked = q.numbers.find(hash) { n =>
+        let (other, from, to) = q.texts[n]
+        other == letter && q.wire.view_range(from, to).eq(text)
+    }
+    if asked.is_some() { return }
+    if question != .Prefix && question != .CommandPrefix { q.are_urgent = true }
+    q.wire.push_byte(letter)
+    q.wire.push_u32_le(text.len().to_u32())
+    let from = q.wire.len()
+    q.wire.push_bytes(text)
+    q.numbers.insert(hash, q.texts.len())
+    q.texts.push((letter, from, q.wire.len()))
+}
+
+/// Numbers by hash. Two keys with one hash take the next free places, so the caller compares the keys.
+priv struct Index { numbers: Map<u64, u64> }
+
+priv fn Index.find(index: Index, hash: u64, is: u64 -> bool) -> Option<u64> {
+    loop (at: u64 = hash) {
+        let .Some(number) = index.numbers.get_cloned(at) else { break .None }
+        if is(number) { break .Some(number) }
+        continue(at.wrapping_add(1))
+    }
+}
+
+priv fn Index.insert(mut index: Index, hash: u64, number: u64) {
+    let at = hash
+    while index.numbers.contains(at) { at = at.wrapping_add(1) }
+    index.numbers.insert(at, number)
+}
+
+priv fn hash_of(letter: u8, text: [u8]) -> u64 { std.hash.xxh64(text, letter.to_u64()) }
+
+/// `shim/facts.c` knows the questions by these letters.
+pub fn Question.letter(q: Question) -> u8 {
+    match q {
+        .Words => 'w',
+        .Type => 't',
+        .TypeUnaliased => 'u',
+        .Alias => 'a',
+        .GlobalAlias => 'g',
+        .Parameter => 'p',
+        .Expansion => 'e',
+        .File => 'f',
+        .Prefix => 'x',
+        .CommandPrefix => 'c',
+        .Options => 'o',
+        .Value => 'v',
+        .Characters => 'm',
+        .Name => 'n',
+    }
+}

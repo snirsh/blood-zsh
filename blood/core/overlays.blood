@@ -1,0 +1,84 @@
+namespace blood_zsh.core
+
+/// What ZLE itself highlights, in characters of the buffer: the selected region, pasted text, the match
+/// of a search, and the suffix that a completion may take back. ZLE draws the colours of
+/// `region_highlight` over it, so it has to go on top once more.
+pub struct Overlay {
+    from: u64
+    to: u64
+    spec: str
+}
+
+priv struct OverlayKind {
+    /// Its name in `zle_highlight`.
+    context: str
+    /// The parameters that say whether and where it is.
+    active: str
+    from: str
+    to: str
+    spec: str
+}
+
+const OVERLAY_KINDS: [OverlayKind; 4] = [
+    OverlayKind { context: "region:", active: "REGION_ACTIVE", from: "MARK", to: "CURSOR", spec: "standout" },
+    OverlayKind { context: "paste:", active: "YANK_ACTIVE", from: "YANK_START", to: "YANK_END", spec: "standout" },
+    OverlayKind {
+        context: "isearch:",
+        active: "ISEARCHMATCH_ACTIVE",
+        from: "ISEARCHMATCH_START",
+        to: "ISEARCHMATCH_END",
+        spec: "underline",
+    },
+    OverlayKind { context: "suffix:", active: "SUFFIX_ACTIVE", from: "SUFFIX_START", to: "SUFFIX_END", spec: "bold" },
+]
+
+/// The buffer is the line from byte `hidden` on.
+pub fn Shell.overlays(shell: Shell, line: [u8], hidden: u64, chars: Characters, mut questions: Questions) -> Vec<Overlay> {
+    let before = chars.before(hidden)
+    let overlays: Vec<Overlay> = []
+    for kind in OVERLAY_KINDS {
+        let active = shell.position(kind.active, mut questions)
+        if active == 0 { continue }
+        let one = shell.position(kind.from, mut questions)
+        let other = shell.position(kind.to, mut questions)
+        let from = std.num.min(one, other)
+        let to = std.num.max(one, other)
+        if kind.active == "REGION_ACTIVE" {
+            if active == 2 {
+                from = chars.before(row_start(line, hidden, chars.byte_of(before + from))) - before
+                to = chars.before(std.bytes.find_byte(line, chars.byte_of(before + to), line.len(), '\n')) - before
+            } else if shell.facts.value(ask(shell.facts, .Value, b"KEYMAP", mut questions)).eq(b"vicmd") {
+                // There the cursor is on a character, which counts.
+                to += 1
+            }
+        }
+        let user = ask(shell.facts, .Value, b"zle_highlight", mut questions)
+        overlays.push(Overlay { from, to, spec: overlay_spec(kind, shell.facts.answer_or_empty(user)) })
+    }
+    overlays
+}
+
+pub fn Shell.position(shell: Shell, name: str, mut questions: Questions) -> u64 {
+    number(shell.facts.value(ask(shell.facts, .Value, name, mut questions))) ?? 0
+}
+
+/// The user's choice in `zle_highlight`, of which the last one counts. The entry `none` turns off the
+/// default, wherever it is.
+priv fn overlay_spec(kind: OverlayKind, user: [u8]) -> str {
+    let default = kind.spec.clone()
+    let chosen: Option<str> = .None
+    let at: u64 = 0
+    while next_field(user, mut at) is .Some(entry) {
+        if entry.eq(b"none") {
+            default = ""
+        } else if entry.starts_with(kind.context) {
+            chosen = .Some(std.bytes.to_str(entry[kind.context.len()..]) ?? "")
+        }
+    }
+    let spec = chosen ?? default
+    if spec == "none" { "" } else { spec }
+}
+
+priv fn row_start(line: [u8], hidden: u64, at: u64) -> u64 {
+    if std.bytes.rfind_byte(line[hidden..at], '\n') is .Some(newline) { hidden + newline + 1 } else { hidden }
+}

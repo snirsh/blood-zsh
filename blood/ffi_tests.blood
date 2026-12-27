@@ -9,12 +9,12 @@ test "an export writes its result and its length" {
     assert std.bytes.to_str(out[0..4])? == " log"
 }
 
-test "an export that lacks room writes nothing" {
+test "an export that lacks room says how much it needs" {
     let out: [u8; 3] = [7; 3]
     let written: u32 = 9
     let at: u64 = 0
     assert suggest(b"git", b"git log\x00", mut at, mut out, mut written) == OUTPUT_TOO_SMALL
-    assert written == 0
+    assert written == 4
     assert out[0] == 7
 }
 
@@ -23,6 +23,43 @@ test "suggest reports a page without a match" {
     let written: u32 = 9
     let at: u64 = 0
     assert suggest(b"git", b"ls\x00", mut at, mut out, mut written) == NO_MATCH
+    assert written == 0
+    assert out[0] == 7
+}
+
+test "highlight asks for facts until it has them" {
+    let out: [u8; 512] = [0; 512]
+    let written: u32 = 0
+    let facts = std.bytes.Bytes.new()
+    let rounds: u64 = 0
+    while highlight(b"nope", 0, facts, mut out, mut written) == NEED_FACTS {
+        assert written > 0
+        // Each question again. The line is one word, and all other answers are empty.
+        let at: u64 = 0
+        while at < written.to_u64() {
+            let end = at + 5 + std.bytes.load_u32_le(out, at + 1).to_u64()
+            facts.push_bytes(out[at..end])
+            if out[at] == 'w' {
+                facts.push_u32_le(8)
+                facts.push_u32_le(4)
+                facts.push_bytes(b"nope")
+            } else {
+                facts.push_u32_le(0)
+            }
+            at = end
+        }
+        rounds += 1
+        assert rounds < 10
+    }
+    assert std.bytes.to_str(out[0..written.to_u64()])? == "0 4 fg=red,bold\n"
+    assert highlight(b"nope", 0, facts, mut out[0..2], mut written) == OUTPUT_TOO_SMALL
+    assert written == 16
+}
+
+test "highlight refuses malformed facts" {
+    let out: [u8; 8] = [7; 8]
+    let written: u32 = 9
+    assert highlight(b"ls", 0, b"t\x05", mut out, mut written) == MALFORMED_FACTS
     assert written == 0
     assert out[0] == 7
 }

@@ -1,26 +1,471 @@
+/// A port of the `main` highlighter of zsh-syntax-highlighting 0.8.0; NOTICE has its licence.
+///
+/// It gives every line the same regions as the original does, in the same order, down to what looks
+/// like a mistake there. A rule that seems odd and has no explanation is one of those.
 namespace blood_zsh.core
 
-/// Appends one `START END STYLE` line per highlighted region, with offsets in ZLE characters.
+/// Appends the regions of `line` to `out` and returns true. If `known` lacks facts, this appends every
+/// question that came up instead and returns false: the caller adds the answers to `known` and calls
+/// again. The same line and facts always get the same reply.
 ///
-/// Until M4 brings the real highlighter this underlines the first word.
-pub fn highlight(buffer: [u8], mut out: std.bytes.Bytes) {
-    let start: u64 = 0
-    while start < buffer.len() && std.bytes.is_space(buffer[start]) { start += 1 }
-    let end = start
-    let at = start
-    while at < buffer.len() && !std.bytes.is_space(buffer[at]) {
-        at += char_len(buffer, at)
-        end += 1
+/// The user is editing the line from byte `hidden` on; what is before that was entered earlier.
+pub fn highlight(line: [u8], hidden: u64, known: [u8], mut out: std.bytes.Bytes) -> bool fails { std.Malformed } {
+    let facts = Facts.parse(known)?
+    let found = Found { regions: [], questions: Questions.new(), steps_left: 20000 + 16 * line.len() }
+    let overlays: Vec<Overlay> = []
+    let hidden = std.num.min(hidden, line.len())
+    let settings = Settings.read(facts, mut found.questions)
+    let lengths: Option<u64> = if std.bytes.is_ascii(line) { .None } else { ask(facts, .Characters, line, mut found.questions) }
+    let chars = Characters.new(line.len(), facts.answer_or_empty(lengths))
+    if found.questions.is_empty() && settings.allow(chars.before(line.len()) - chars.before(hidden)) {
+        let shell = Shell { facts, settings }
+        let _ = highlight_list(shell, line, 0, .None, true, 0, mut found)
+        if found.steps_left == 0 { return true }
+        overlays = shell.overlays(line, hidden, chars, mut found.questions)
+        if found.questions.is_empty() {
+            let visible = settings.visible(line, hidden, chars)
+            write_regions(found.regions, hidden, visible, chars, shell.facts.answer_or_empty(settings.styles), mut out)
+        }
     }
-    if end == start { return }
-    out.push_u64(start)
-    out.push_byte(' ')
-    out.push_u64(end)
-    out.push_str(" underline\n")
+    if !found.questions.is_empty() {
+        out.push_bytes(found.questions.wire)
+        return false
+    }
+    for overlay in overlays { write_region(overlay.from, overlay.to, overlay.spec, mut out) }
+    true
 }
 
-/// Bytes in the character at `at`. A malformed byte is one character: ZLE admits those only in
-/// single-byte locales, where every byte is one.
-priv fn char_len(buffer: [u8], at: u64) -> u64 {
-    try { std.bytes.decode_utf8_at(buffer, at)?.len } catch { std.Malformed { .. } => 1 }
+/// What the call has collected so far. It holds no views, so that it can change while a word is in use.
+pub struct Found {
+    regions: Vec<Region>
+    questions: Questions
+    /// How much more work the line is worth. If aliases that stand for two others each, or brackets that
+    /// can be read in two ways, make it grow without end, the line gets no colours.
+    steps_left: u64
+}
+
+/// Counts a step that goes through `len` bytes, and says whether to take it.
+pub fn Found.goes_on(mut f: Found, len: u64) -> bool {
+    f.steps_left -= std.num.min(f.steps_left, 1 + len / 1000)
+    f.steps_left > 0
+}
+
+pub fn Found.add(mut f: Found, from: u64, to: u64, style: Style) {
+    f.regions.push(Region { from, to, style })
+}
+
+/// A substitution nested deeper than this gets no styles inside. Each level uses stack, and asks its
+/// questions only after the one around it has its answers.
+const MAX_DEPTH: u64 = 32
+
+/// What an open bracket or keyword waits for.
+@derive(Copy, Eq, Show)
+priv enum Frame {
+    /// `(`
+    Round
+    /// `[`
+    Square
+    /// `{`
+    Curly
+    /// `[[`
+    Test
+    /// `$(`, `<(`, `>(` and `=(`
+    Substitution
+    Do
+    Foreach
+    /// `if` and `elif`, until `then`
+    Condition
+    /// `if`, until `fi`
+    If
+}
+
+/// What the next word may be. Several can hold at once: after `sudo -i` comes an option or a command.
+@derive(Copy, Eq, Show)
+priv struct Expect {
+    command: bool = false
+    /// The start of a pipeline, where `!` may be.
+    pipeline: bool = false
+    /// An option of a precommand such as `sudo`.
+    option: bool = false
+    /// The argument of such an option.
+    option_argument: bool = false
+    /// Anything after the command, or its end.
+    argument: bool = false
+    /// `always`, after a block.
+    always: bool = false
+}
+
+const START: Expect = Expect { command: true, pipeline: true }
+const REST: Expect = Expect { argument: true }
+
+/// The state while going through one list of commands: the line, or the inside of a substitution.
+pub struct List {
+    /// Where the list's text starts in the line, and where the current word is in that text.
+    base: u64
+    from: u64 = 0
+    to: u64 = 0
+    /// How many bytes separate the word from the one before.
+    gap: u64 = 0
+    /// The words to come, last one first.
+    words: Vec<[u8]>
+    expect: Expect = REST
+    next: Expect = START
+    /// For how many words `next` has to wait: a redirection and its target can be anywhere in a command.
+    stalled: u64 = 0
+    /// Whether the previous word and this one end in `<&` or `>&`.
+    after_fd_operator: bool = false
+    is_fd_operator: bool = false
+    /// What waits to be closed, the innermost last.
+    frames: Vec<Frame>
+    /// The aliases being expanded, the innermost last: how many words are left of each.
+    aliases: Vec<u64>
+    /// Their names, each with the number of aliases around it.
+    seen: Vec<([u8], u64)>
+    /// An alias shows as one word, and as an error if any word in it is one.
+    alias_style: Style = .Alias
+    /// If the words of a parameter stand in for it, how many of them are left. They show as one word,
+    /// too, with the style of the first.
+    parameter: u64 = 0
+    parameter_style: Option<Style> = .None
+    /// What the last word in command position was.
+    meaning: Option<Meaning> = .None
+    /// The last precommand, as an index into the table.
+    precommand: u64 = 0
+    globs: bool = true
+    /// Whether an assignment came before the command.
+    assigned: bool = false
+    /// Whether the words are inside of `name=(`.
+    in_array: bool = false
+}
+
+/// How far a list went: to its closing bracket, which it includes, or to the end of its text.
+@derive(Copy)
+priv struct Reach {
+    end: u64
+    closed: bool
+}
+
+/// What is left to do with a word.
+@derive(Copy)
+priv enum Outcome {
+    /// The whole word gets this style.
+    Mark(Style)
+    Done
+    /// The word is a parameter, and its words come next.
+    Expand
+    /// The word closes the substitution that the list is in.
+    Close
+}
+
+/// Highlights the commands in `text`, which starts at byte `base` of the line. In a substitution the
+/// list ends with the bracket that closes it; `text` may go on. `is_last` says that the line ends
+/// where `text` does.
+priv fn highlight_list(shell: Shell, text: [u8], base: u64, inside: Option<Frame>, is_last: bool, depth: u64, mut found: Found) -> Reach {
+    if depth > MAX_DEPTH || !found.goes_on(text.len()) { return Reach { end: text.len(), closed: false } }
+    let frames: Vec<Frame> = []
+    if inside is .Some(frame) { frames.push(frame) }
+    if text.is_empty() { return Reach { end: 0, closed: false } }
+    let answer = shell.ask(.Words, text, mut found)
+    if answer.is_none() { return likely_reach(text) }
+    let words = shell.facts.fields(answer)
+    // `$(<file)` reads the file, whatever is in its name.
+    let reads_file = inside.is_some() && words.len() == 3 && words[0].eq(b")") && is_redirection(words[2]) && has(words[2], '<')
+    let list = List { base, words, frames, aliases: [], seen: [], globs: !reads_file }
+    let next = (try list.words.pop()).ok()
+    let was_expanded = false
+    while found.goes_on(0) {
+        let outcome = if was_expanded {
+            // The first word of a parameter counts twice: in place of the parameter, and after it.
+            highlight_value(shell, next ?? b"", text.len(), is_last, depth, mut list, mut found)
+        } else if next is .Some(word) {
+            highlight_word(shell, word, text, is_last, depth, mut list, mut found)
+        } else {
+            break
+        }
+        match outcome {
+            .Mark(style) => list.mark(style, mut found),
+            .Done | .Expand => {}
+            .Close => return Reach { end: list.from + 1, closed: true },
+        }
+        if !was_expanded { next = (try list.words.pop()).ok() }
+        was_expanded = outcome is .Expand
+    }
+    // An alias that is still open in a parameter takes the parameter's style with it.
+    if !list.aliases.is_empty() {
+        list.end_aliases(mut found)
+    } else if list.parameter == 1 {
+        list.end_parameter(mut found)
+    }
+    let rest = part(text, list.to, text.len())
+    let gap = gap_len(rest, { c => std.bytes.is_space(c) })
+    Reach { end: list.to + if gap == rest.len() { gap } else { list.gap }, closed: false }
+}
+
+/// Where a list whose words are not known yet should end. Going on in the wrong place would raise
+/// questions about texts that are no list at all: one for each `$(` in it, again in every round.
+priv fn likely_reach(text: [u8]) -> Reach {
+    let open: u64 = 1
+    let at: u64 = 0
+    while at < text.len() {
+        if text[at] == '\\' { at += 1 } else if text[at] == '(' { open += 1 } else if text[at] == ')' { open -= 1 }
+        at += 1
+        if open == 0 { return Reach { end: at, closed: true } }
+    }
+    Reach { end: text.len(), closed: false }
+}
+
+/// How many bytes at the start of `text` are blank or escape a newline.
+priv fn gap_len(text: [u8], is_blank: u8 -> bool) -> u64 {
+    let at: u64 = 0
+    while at < text.len() {
+        if is_blank(text[at]) {
+            at += 1
+        } else if text[at] == '\\' && byte(text, at + 1) == '\n' {
+            at += 2
+        } else {
+            break
+        }
+    }
+    at
+}
+
+/// `text[from..to]`, or as much of it as there is. The shell's words can be shorter than their source,
+/// so an offset that adds up their lengths may be anywhere.
+priv fn part(text: [u8], from: u64, to: u64) -> [u8] {
+    let to = std.num.min(to, text.len())
+    text[std.num.min(from, to)..to]
+}
+
+/// The byte at `at`, or 0 behind the end.
+priv fn byte(text: [u8], at: u64) -> u8 {
+    if at < text.len() { text[at] } else { 0 }
+}
+
+priv fn has(text: [u8], c: u8) -> bool { std.bytes.find_byte_opt(text, c).is_some() }
+
+/// The word as text if it is short enough to be a keyword or operator, else nothing.
+priv fn keyword(word: [u8]) -> str {
+    if word.len() > 9 { "" } else { std.bytes.to_str(word) ?? "" }
+}
+
+priv fn highlight_word(shell: Shell, word: [u8], text: [u8], is_last: bool, depth: u64, mut list: List, mut found: Found) -> Outcome {
+    list.advance(mut found)
+    if list.expect.command {
+        list.in_array = false
+        if word.eq(b"noglob") { list.globs = false }
+    }
+    let is_new = !list.is_expanding()
+    if is_new { list.locate(word.len(), text) }
+    // The shell's splitter turns a newline into `;`.
+    let is_newline = is_new && word.eq(b";") && byte(text, list.from) == '\n'
+    let word = if is_newline { text[list.from..list.from + 1] } else { word }
+    list.after_fd_operator = list.is_fd_operator
+    list.is_fd_operator = ends_with_fd_operator(word)
+
+    if shell.settings.interactive_comments && is(byte(word, 0), shell.settings.hash) {
+        list.stalled = 1
+        return .Mark(if list.expect.argument || list.expect.command { .Comment } else { .Unknown })
+    }
+    if list.expect.command && list.stalled == 0 {
+        let is_alias = list.look_up(shell, word, mut found)
+        if is_alias { return .Done }
+    }
+    if is_redirection(word) {
+        if list.stalled == 1 { return .Mark(.Unknown) }
+        list.stalled = 2
+        return .Mark(.Redirection)
+    }
+    if is_named_fd(word) && !list.words.is_empty() && is_redirection(list.words[list.words.len() - 1]) {
+        list.stalled = 3
+        return .Mark(.NamedFd)
+    }
+
+    if list.parameter == 0 && list.meaning == .Some(.Unknown) && parameter_name(word) is .Some(name) {
+        let values = shell.facts.fields(shell.ask(.Parameter, name, mut found))
+        // The first field says that the shell may look at the value.
+        if (try values.pop()).is_ok() {
+            if values.is_empty() && list.stalled == 0 {
+                list.stalled = 1
+                return .Mark(.Comment)
+            }
+            list.parameter = 1 + values.len()
+            for value in values { if !value.is_empty() { list.words.push(value.clone()) } }
+            return .Expand
+        }
+    }
+    highlight_plain(shell, word, text.len(), is_last, depth, mut list, mut found)
+}
+
+/// Handles the first word of a parameter in place of `$name`.
+priv fn highlight_value(shell: Shell, word: [u8], len: u64, is_last: bool, depth: u64, mut list: List, mut found: Found) -> Outcome {
+    list.is_fd_operator = ends_with_fd_operator(word)
+    list.meaning = shell.meaning(.TypeUnaliased, word, mut found)
+    highlight_plain(shell, word, len, is_last, depth, mut list, mut found)
+}
+
+/// Handles a word that is not an alias, a redirection or a parameter.
+priv fn highlight_plain(shell: Shell, word: [u8], len: u64, is_last: bool, depth: u64, mut list: List, mut found: Found) -> Outcome {
+    if list.stalled == 0 { list.read_option(word) }
+    if is_separator(word) && !(is_and_or(word) && list.frames.contains(.Test)) {
+        return .Mark(list.separate(word))
+    }
+    let place = Place {
+        base: list.base,
+        from: list.from,
+        to: list.to,
+        len,
+        is_last,
+        redirected: list.stalled > 0,
+        after_fd_operator: list.after_fd_operator,
+        globs: list.globs,
+        in_alias: !list.aliases.is_empty(),
+        depth,
+    }
+    if list.stalled == 0 && list.expect.always && word.eq(b"always") {
+        list.globs = true
+        list.assigned = false
+        list.next = START
+        return .Mark(.Reserved)
+    }
+    if list.stalled == 0 && list.expect.command {
+        let outcome = command_word(shell, word, place, mut list, mut found)
+        if outcome is .Mark(_) && opens_command(word) { list.next = START }
+        return outcome
+    }
+    if shell.holds(.GlobalAlias, word, mut found) { return .Mark(.GlobalAlias) }
+    argument_word(shell, word, place, mut list, mut found)
+}
+
+pub fn List.is_expanding(list: List) -> bool { !list.aliases.is_empty() || list.parameter > 0 }
+
+/// Styles the current word, or part of it. What stands in for the word has no place of its own.
+pub fn List.mark_part(mut list: List, from: u64, to: u64, style: Style, mut found: Found) {
+    if list.hides(style) { return }
+    found.add(list.base + from, list.base + to, style)
+}
+
+pub fn List.mark(mut list: List, style: Style, mut found: Found) {
+    if list.hides(style) { return }
+    found.add(list.base + list.from, list.base + list.to, style)
+}
+
+/// Whether the word comes from an alias or parameter, which then takes note of the style.
+pub fn List.hides(mut list: List, style: Style) -> bool {
+    if !list.aliases.is_empty() {
+        if style == .Unknown { list.alias_style = .Unknown }
+        return true
+    }
+    if list.parameter == 0 { return false }
+    if style == .Unknown || list.parameter_style.is_none() { list.parameter_style = .Some(style) }
+    true
+}
+
+/// Leaves the previous word: ends the aliases and the parameter that it completes, and moves `expect` on.
+pub fn List.advance(mut list: List, mut found: Found) {
+    if !list.aliases.is_empty() {
+        let last = list.aliases.len() - 1
+        if list.aliases[last] > 0 { list.aliases[last] -= 1 }
+        while !list.aliases.is_empty() && list.aliases[list.aliases.len() - 1] == 0 {
+            let last = list.aliases.len() - 1
+            list.aliases.truncate(last)
+        }
+        if list.aliases.is_empty() { list.end_aliases(mut found) } else { list.forget_aliases() }
+    }
+    if list.parameter > 0 {
+        list.parameter -= 1
+        if list.parameter == 0 { list.end_parameter(mut found) }
+    }
+    if list.stalled == 0 {
+        list.expect = list.next
+        list.next = REST
+    } else if list.parameter == 0 {
+        list.stalled -= 1
+    }
+}
+
+pub fn List.end_aliases(mut list: List, mut found: Found) {
+    list.aliases.clear()
+    list.seen.clear()
+    let style = list.alias_style
+    list.mark(style, mut found)
+}
+
+pub fn List.end_parameter(mut list: List, mut found: Found) {
+    list.parameter = 0
+    if list.parameter_style is .Some(style) { list.mark(style, mut found) }
+    list.parameter_style = .None
+}
+
+/// Allows the aliases to be expanded again that ended.
+pub fn List.forget_aliases(mut list: List) {
+    let open = list.aliases.len()
+    list.seen.retain { s => s.1 < open }
+}
+
+/// Finds the next word, of `len` bytes, behind the blanks and escaped newlines that follow the last one.
+pub fn List.locate(mut list: List, len: u64, text: [u8]) {
+    list.gap = gap_len(part(text, list.to, text.len()), { c => c == ' ' || c == '\t' })
+    list.from = list.to + list.gap
+    list.to = list.from + len
+}
+
+/// Finds out what the word in command position means. True if it is an alias: its words come next.
+pub fn List.look_up(mut list: List, shell: Shell, word: [u8], mut found: Found) -> bool {
+    let is_open = std.slice.any(list.seen, { s => s.0.eq(word) })
+    let meaning = shell.meaning(if is_open { .TypeUnaliased } else { .Type }, word, mut found)
+    list.meaning = meaning
+    if meaning == .Some(.Alias) {
+        if word.len() > 1 && has(word[1..], '=') {
+            list.mark(.Unknown, mut found)
+            return true
+        }
+        let body = shell.ask(.Alias, word, mut found)
+        let words = shell.facts.fields(shell.ask(.Words, shell.facts.answer_or_empty(body), mut found))
+        let depth = list.aliases.len()
+        list.seen.push((word.clone(), depth))
+        if depth == 0 { list.alias_style = .Alias } else { list.aliases[depth - 1] -= 1 }
+        list.aliases.push(words.len() + 1)
+        for word in words { list.words.push(word.clone()) }
+        list.stalled += 1
+        return true
+    }
+    let expansion = shell.expand(word, mut found)
+    let expanded = shell.expanded(expansion, word)
+    if !expanded.eq(word) { list.meaning = shell.meaning(.TypeUnaliased, expanded, mut found) }
+    false
+}
+
+/// Pops `frame` if it is the innermost one. Returns `style` then, and an error if not.
+pub fn List.close(mut list: List, frame: Frame, style: Style) -> Style {
+    if !list.is_inside(frame) { return .Unknown }
+    list.frames.truncate(list.frames.len() - 1)
+    style
+}
+
+pub fn List.is_inside(list: List, frame: Frame) -> bool {
+    !list.frames.is_empty() && list.frames[list.frames.len() - 1] == frame
+}
+
+/// Handles `;`, a newline and the like, which end a command.
+pub fn List.separate(mut list: List, word: [u8]) -> Style {
+    let is_newline = word.eq(b"\n")
+    let is_semicolon = word.eq(b";")
+    let unclosed = list.close(.Test, .Default) == .Default || list.close(.Square, .Default) == .Default
+    let fits = if unclosed {
+        false
+    } else if list.in_array {
+        is_newline
+    } else {
+        // An empty command is an error, but aliases of several lines are full of them.
+        list.expect.argument || list.expect.command && (is_newline || is_semicolon && !list.aliases.is_empty())
+    }
+    if list.in_array && (is_newline || is_semicolon) {
+        list.next = REST
+    } else {
+        list.next = Expect { command: true, pipeline: !word.eq(b"|") && !word.eq(b"|&") }
+        list.globs = true
+        list.assigned = false
+        list.forget_aliases()
+    }
+    if fits { .CommandSeparator } else { .Unknown }
 }

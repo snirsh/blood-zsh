@@ -6,6 +6,8 @@ namespace blood_zsh
 pub const OK: i32 = 1
 pub const OUTPUT_TOO_SMALL: i32 = 2
 pub const NO_MATCH: i32 = 3
+pub const NEED_FACTS: i32 = 4
+pub const MALFORMED_FACTS: i32 = 5
 
 /// Searches one page of history from offset `at`: entries newest first, each ending in NUL. To skip
 /// a match the caller asks again with the `at` it got back, and on `NO_MATCH` it may go on with the
@@ -20,17 +22,27 @@ pub fn suggest(buffer: [u8], history: [u8], mut at: u64, mut out: [u8], mut writ
     }
 }
 
+/// Highlights `line`, which the user is editing from byte `hidden` on, with what `facts` tells about it.
+/// `OK`: `out` holds the regions, one `START END SPEC` line each. `NEED_FACTS`: `out` holds questions.
+/// The caller appends each one with its answer to `facts`, in the format of `Facts.parse`, and calls
+/// again. `OUTPUT_TOO_SMALL`: `written` is the size that `out` needs.
 @export("blood_zsh_highlight")
-pub fn highlight(buffer: [u8], mut out: [u8], mut written: u32) -> i32 {
-    let regions = std.bytes.Bytes.new()
-    blood_zsh.core.highlight(buffer, mut regions)
-    deliver(regions.view_of(), mut out, mut written)
+pub fn highlight(line: [u8], hidden: u64, facts: [u8], mut out: [u8], mut written: u32) -> i32 {
+    written = 0
+    let reply = std.bytes.Bytes.new()
+    let is_complete = try {
+        blood_zsh.core.highlight(line, hidden, facts, mut reply)?
+    } catch {
+        std.Malformed { .. } => return MALFORMED_FACTS,
+    }
+    let status = deliver(reply, mut out, mut written)
+    if status != OK || is_complete { status } else { NEED_FACTS }
 }
 
-/// Copies all of `result` or none of it.
+/// Copies all of `result` or none of it, and says how long it is.
 priv fn deliver(result: [u8], mut out: [u8], mut written: u32) -> i32 {
-    written = 0
+    written = result.len().to_u32()
     if result.len() > out.len() { return OUTPUT_TOO_SMALL }
-    written = std.slice.copy_bytes(mut out, result).to_u32()
+    let _ = std.slice.copy_bytes(mut out, result)
     OK
 }

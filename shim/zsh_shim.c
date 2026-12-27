@@ -7,23 +7,30 @@
 #include "zsh.mdh"
 
 #include "blood_zsh.h"
+#include "facts.h"
 
 /* Builtin exit statuses. */
 enum {
     SHOWN = 0,
-    FAILED = 1,       /* Blood trapped or refused, or ^C: the display state was cleared */
-    NOT_IN_WIDGET = 2 /* no writable ZLE state here: nothing was touched */
+    FAILED = 1,        /* Blood trapped or refused, or ^C: the display state was cleared */
+    NOT_IN_WIDGET = 2, /* no writable ZLE state here: nothing was touched */
+    NOTHING_FOUND = 3  /* no history entry starts with the buffer: the suggestion was cleared */
 };
 
 /* The statuses of blood/ffi.blood that the shim acts on. */
 enum {
     BLOOD_TRAPPED = 0,
     BLOOD_OK = 1,
-    BLOOD_NO_MATCH = 3
+    BLOOD_OUTPUT_TOO_SMALL = 2,
+    BLOOD_NO_MATCH = 3,
+    BLOOD_NEED_FACTS = 4
 };
 
-/* The longest result that blood_zsh_highlight may write. */
-#define SCRATCH_SIZE 4096
+/* Room for the regions or questions of an ordinary line. Blood says how much a longer one needs. */
+#define REPLY_SIZE 4096
+
+/* Far more than a line needs: each level of nesting and each alias in a chain takes a few rounds. */
+#define MAX_ROUNDS 1000
 
 /* Blood gets the history in pages of about this size, so an early match costs little. */
 #define PAGE_SIZE 16384
@@ -180,31 +187,36 @@ write_highlights(char *regions, int len)
     setaparam("region_highlight", entries);
 }
 
-/* Ends a Blood call. Returns its status, or BLOOD_TRAPPED if its output cannot be trusted. */
+/* Blood's status, or BLOOD_TRAPPED if its output cannot be trusted. */
 static int32_t
-leave_blood(int32_t status, uint32_t written, size_t size)
+checked(int32_t status, uint32_t written, size_t size)
 {
-    int32_t trap = blood_zsh_last_trap_code();
-
-    blood_zsh_thread_leave();
-    return trap || written > size ? BLOOD_TRAPPED : status;
+    return blood_zsh_last_trap_code() || (written > size && status != BLOOD_OUTPUT_TOO_SMALL) ? BLOOD_TRAPPED : status;
 }
 
 /*
- * Blocks every signal meanwhile. zsh would run a user's trap at once, even in
+ * Blocks the signals meanwhile. zsh would run a user's trap at once, even in
  * the middle of an allocation, and the trap could free the history being read.
+ * Those that report a fault cannot be blocked, as they would come back without
+ * end, but zsh can queue the user's traps for them.
  */
 static int
 show(int (*display)(const sigset_t *users_mask))
 {
+    static const int faults[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP, SIGABRT};
     int status = NOT_IN_WIDGET;
-    sigset_t all, users_mask;
+    sigset_t blocked, users_mask;
+    size_t i;
 
-    sigfillset(&all);
-    sigprocmask(SIG_BLOCK, &all, &users_mask);
+    sigfillset(&blocked);
+    for (i = 0; i < sizeof(faults) / sizeof(*faults); i++)
+        sigdelset(&blocked, faults[i]);
+    sigprocmask(SIG_BLOCK, &blocked, &users_mask);
+    queue_signals();
     if (in_widget())
         status = display(&users_mask);
     sigprocmask(SIG_SETMASK, &users_mask, NULL);
+    unqueue_signals();
     return status;
 }
 
@@ -233,7 +245,8 @@ suggest(const sigset_t *users_mask)
             if (!blood_zsh_thread_enter()) {
                 status = blood_zsh_suggest((uint8_t *)buffer, buffer_len, (uint8_t *)history, len,
                                            &at, (uint8_t *)text, len, &written);
-                status = leave_blood(status, written, len);
+                status = checked(status, written, len);
+                blood_zsh_thread_leave();
             }
             text[status == BLOOD_OK ? written : 0] = '\0';
         } while (status == BLOOD_OK && ignored &&
@@ -244,23 +257,43 @@ suggest(const sigset_t *users_mask)
         *text = '\0';
     }
     write_postdisplay(text);
-    return status == BLOOD_OK || status == BLOOD_NO_MATCH ? SHOWN : FAILED;
+    return status == BLOOD_OK ? SHOWN : status == BLOOD_NO_MATCH ? NOTHING_FOUND : FAILED;
 }
 
+/*
+ * Asks Blood for the regions of the line until it has every fact that they depend on. A line that the
+ * user goes on with after an unclosed quote or the like includes what came before.
+ */
 static int
 highlight(UNUSED(const sigset_t *users_mask))
 {
-    char *buffer = dupstring(read_buffer()), regions[SCRATCH_SIZE];
+    char *before = getsparam("PREBUFFER"), *line = dyncat(before ? before : "", read_buffer());
+    struct facts facts = {NULL, 0, 0};
+    struct inquiry inquiry;
     int32_t status = BLOOD_TRAPPED;
     uint32_t written = 0;
-    int len;
+    size_t size = REPLY_SIZE;
+    uint8_t *reply = zhalloc(size);
+    int len, hidden = 0, rounds = 0;
 
-    unmetafy(buffer, &len);
+    if (before)
+        unmetafy(dupstring(before), &hidden);
+    unmetafy(line, &len);
     if (!blood_zsh_thread_enter()) {
-        status = blood_zsh_highlight((uint8_t *)buffer, len, (uint8_t *)regions, SCRATCH_SIZE, &written);
-        status = leave_blood(status, written, SCRATCH_SIZE);
+        begin_inquiry(&inquiry);
+        do {
+            status = blood_zsh_highlight((uint8_t *)line, len, hidden, facts.bytes, facts.len, reply, size, &written);
+            status = checked(status, written, size);
+            if (status == BLOOD_OUTPUT_TOO_SMALL)
+                reply = zhalloc(size = written);
+            else if (status != BLOOD_NEED_FACTS || is_interrupted() || !answer_questions(&inquiry, reply, written, &facts))
+                break;
+        } while (++rounds < MAX_ROUNDS);
+        end_inquiry(&inquiry);
+        zfree(facts.bytes, facts.size);
+        blood_zsh_thread_leave();
     }
-    write_highlights(regions, status == BLOOD_OK ? written : 0);
+    write_highlights((char *)reply, status == BLOOD_OK ? written : 0);
     return status == BLOOD_OK ? SHOWN : FAILED;
 }
 

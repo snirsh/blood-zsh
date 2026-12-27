@@ -1,0 +1,138 @@
+namespace blood_zsh.core
+
+/// The styles of zsh-syntax-highlighting's `main` highlighter.
+@derive(Copy, Eq, Show)
+pub enum Style {
+    Default
+    Unknown
+    Reserved
+    SuffixAlias
+    GlobalAlias
+    Alias
+    Builtin
+    Function
+    Command
+    Precommand
+    CommandSeparator
+    AutoDirectory
+    Path
+    PathPrefix
+    PathSeparator
+    PathPrefixSeparator
+    Globbing
+    HistoryExpansion
+    CommandSubstitution
+    CommandSubstitutionQuoted
+    CommandSubstitutionUnquoted
+    CommandSubstitutionDelimiter
+    CommandSubstitutionDelimiterQuoted
+    CommandSubstitutionDelimiterUnquoted
+    ProcessSubstitution
+    ProcessSubstitutionDelimiter
+    ArithmeticExpansion
+    SingleHyphenOption
+    DoubleHyphenOption
+    BackQuoted
+    BackQuotedUnclosed
+    BackQuotedDelimiter
+    SingleQuoted
+    SingleQuotedUnclosed
+    DoubleQuoted
+    DoubleQuotedUnclosed
+    DollarQuoted
+    DollarQuotedUnclosed
+    RcQuote
+    DollarInDoubleQuotes
+    BackslashInDoubleQuotes
+    BackslashInDollarQuotes
+    Assign
+    Redirection
+    Comment
+    NamedFd
+    NumericFd
+    Arg0
+}
+
+/// How a style looks unless the user says otherwise.
+priv enum Look {
+    Spec(str)
+    /// Like another style, or the user's setting for that one.
+    Like(Style)
+    /// In no way at all, as only the user can give it a look.
+    Unset
+}
+
+/// The style's key in `ZSH_HIGHLIGHT_STYLES`, and its look there after the original has started.
+pub fn Style.entry(s: Style) -> (str, Look) {
+    match s {
+        .Default => ("default", .Spec("none")),
+        .Unknown => ("unknown-token", .Spec("fg=red,bold")),
+        .Reserved => ("reserved-word", .Spec("fg=yellow")),
+        .SuffixAlias => ("suffix-alias", .Spec("fg=green,underline")),
+        .GlobalAlias => ("global-alias", .Spec("fg=cyan")),
+        .Alias => ("alias", .Like(.Arg0)),
+        .Builtin => ("builtin", .Like(.Arg0)),
+        .Function => ("function", .Like(.Arg0)),
+        .Command => ("command", .Like(.Arg0)),
+        .Precommand => ("precommand", .Spec("fg=green,underline")),
+        .CommandSeparator => ("commandseparator", .Spec("none")),
+        .AutoDirectory => ("autodirectory", .Spec("fg=green,underline")),
+        .Path => ("path", .Spec("underline")),
+        .PathPrefix => ("path_prefix", .Like(.Path)),
+        .PathSeparator => ("path_pathseparator", .Spec("")),
+        .PathPrefixSeparator => ("path_prefix_pathseparator", .Spec("")),
+        .Globbing => ("globbing", .Spec("fg=blue")),
+        .HistoryExpansion => ("history-expansion", .Spec("fg=blue")),
+        .CommandSubstitution => ("command-substitution", .Spec("none")),
+        .CommandSubstitutionQuoted => ("command-substitution-quoted", .Like(.CommandSubstitution)),
+        .CommandSubstitutionUnquoted => ("command-substitution-unquoted", .Like(.CommandSubstitution)),
+        .CommandSubstitutionDelimiter => ("command-substitution-delimiter", .Spec("fg=magenta")),
+        .CommandSubstitutionDelimiterQuoted =>
+            ("command-substitution-delimiter-quoted", .Like(.CommandSubstitutionDelimiter)),
+        .CommandSubstitutionDelimiterUnquoted =>
+            ("command-substitution-delimiter-unquoted", .Like(.CommandSubstitutionDelimiter)),
+        .ProcessSubstitution => ("process-substitution", .Spec("none")),
+        .ProcessSubstitutionDelimiter => ("process-substitution-delimiter", .Spec("fg=magenta")),
+        .ArithmeticExpansion => ("arithmetic-expansion", .Unset),
+        .SingleHyphenOption => ("single-hyphen-option", .Spec("none")),
+        .DoubleHyphenOption => ("double-hyphen-option", .Spec("none")),
+        .BackQuoted => ("back-quoted-argument", .Spec("none")),
+        .BackQuotedUnclosed => ("back-quoted-argument-unclosed", .Like(.BackQuoted)),
+        .BackQuotedDelimiter => ("back-quoted-argument-delimiter", .Spec("fg=magenta")),
+        .SingleQuoted => ("single-quoted-argument", .Spec("fg=yellow")),
+        .SingleQuotedUnclosed => ("single-quoted-argument-unclosed", .Like(.SingleQuoted)),
+        .DoubleQuoted => ("double-quoted-argument", .Spec("fg=yellow")),
+        .DoubleQuotedUnclosed => ("double-quoted-argument-unclosed", .Like(.DoubleQuoted)),
+        .DollarQuoted => ("dollar-quoted-argument", .Spec("fg=yellow")),
+        .DollarQuotedUnclosed => ("dollar-quoted-argument-unclosed", .Like(.DollarQuoted)),
+        .RcQuote => ("rc-quote", .Spec("fg=cyan")),
+        .DollarInDoubleQuotes => ("dollar-double-quoted-argument", .Spec("fg=cyan")),
+        .BackslashInDoubleQuotes => ("back-double-quoted-argument", .Spec("fg=cyan")),
+        .BackslashInDollarQuotes => ("back-dollar-quoted-argument", .Spec("fg=cyan")),
+        .Assign => ("assign", .Spec("none")),
+        .Redirection => ("redirection", .Spec("fg=yellow")),
+        .Comment => ("comment", .Spec("fg=black,bold")),
+        .NamedFd => ("named-fd", .Spec("none")),
+        .NumericFd => ("numeric-fd", .Spec("none")),
+        .Arg0 => ("arg0", .Spec("fg=green")),
+    }
+}
+
+/// How `style` looks, given the keys and values of `ZSH_HIGHLIGHT_STYLES`; empty if it shows nothing.
+priv fn spec_of(style: Style, settings: [u8]) -> str {
+    let current = style
+    while true {
+        let (key, look) = current.entry()
+        let at: u64 = 0
+        while next_field(settings, mut at) is .Some(name) {
+            let value = next_field(settings, mut at) ?? b""
+            if name.eq(key) { return if value.eq("none") { "" } else { std.bytes.to_str(value) ?? "" } }
+        }
+        match look {
+            .Spec(spec) => return if spec == "none" { "" } else { spec },
+            .Like(other) => current = other,
+            .Unset => break,
+        }
+    }
+    ""
+}

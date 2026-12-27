@@ -1,0 +1,40 @@
+recent	git status
+recent	git commit -m "Fix the login redirect"
+recent	cd src/components
+recent	ls -la ~/projects/demo
+recent	npm run build
+recent	docker compose up -d
+recent	docker logs -f --tail 100 web
+recent	grep -rn "TODO" src | head -20
+recent	python3 manage.py runserver 0.0.0.0:8000
+recent	make test
+old	git log --oneline --graph --decorate -20
+old	ssh deploy@staging.example.com
+old	curl -sS https://api.example.com/v1/health | jq .status
+old	tar czf backup.tar.gz src docs README.md
+old	kubectl get pods -n staging -o wide
+old	find . -name '*.log' -mtime +7 -print
+old	for f in *.txt; do echo "$f"; done
+old	cargo test --release -- --nocapture
+old	cat package.json | sort | uniq -c
+old	export NODE_ENV=production
+new	git rebase --onto main feature/login~3 feature/login
+new	git diff HEAD~2 -- src/app.js docs/guide.md
+new	git show --stat "$(git merge-base main HEAD)"
+new	docker run --rm -it -v "$PWD":/work -w /work alpine sh
+new	docker ps -a --format '{{.Names}}: {{.Status}}'
+new	find src -type f -name "*.js" -exec wc -l {} +
+new	for i in {1..10}; do printf '%02d\n' $i; done
+new	while read -r line; do echo "${line%%:*}"; done < notes.txt
+new	if [[ -f .env ]]; then source .env; else echo "no .env"; fi
+new	awk -F, '{ sum += $3 } END { print sum / NR }' data.csv
+new	sed -i '' -e 's/foo/bar/g' src/app.js
+new	ps aux | grep -v grep | grep node | awk '{print $2}'
+new	cp -R ~/projects/demo/src /tmp/demo-backup
+new	echo "Build finished at $(date +%H:%M) on $HOST" >> build.log
+new	LC_ALL=C sort -t: -k3,3n data.csv > sorted.csv 2>&1
+new	sudo lsof -nP -iTCP:8080 -sTCP:LISTEN
+new	npx eslint --fix "src/**/*.js" && npm test -- --watch=false
+new	rsync -avz --delete ./docs/ deploy@example.com:/var/www/docs
+new	open https://example.com/search?q=zsh&lang=en
+new	vim +42 src/components/Button.js

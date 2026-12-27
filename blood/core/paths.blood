@@ -1,0 +1,103 @@
+namespace blood_zsh.core
+
+/// The style of a word that names a file or, at the end of the line, begins to. `None` if it doesn't.
+priv fn path_style(shell: Shell, word: [u8], is_command: bool, place: Place, mut found: Found) -> Option<Style> {
+    let expansion = shell.expand(word, mut found)
+    if expansion is .Open { return .None }
+    let path = shell.expanded(expansion, word)
+    let auto_cd = shell.settings.auto_cd
+    if shell.settings.equals && word.len() > 1 && word[0] == '=' && word[1] != '(' && byte(path, 0) != '/' {
+        // There is no command of this name. The shell will refuse the line.
+        return .Some(.Unknown)
+    }
+    if path.is_empty() || is_blacklisted(shell, path, mut found) { return .None }
+
+    let file = shell.ask(.File, path, mut found)
+    let facts = shell.facts.answer_or_empty(file)
+    let is_directory = has(facts, 'd')
+    if is_command {
+        if has(facts, 'x') && (auto_cd || !is_directory) {
+            return .Some(if is_directory { .AutoDirectory } else { .Arg0 })
+        }
+    } else if !facts.is_empty() {
+        return .Some(.Path)
+    }
+    if path[0] != '/' && (auto_cd || !is_command) {
+        for directory in shell.facts.fields(shell.ask(.Value, b"cdpath", mut found)) {
+            if directory.is_empty() { continue }
+            let file = shell.ask(.File, joined(directory, path), mut found)
+            let facts = shell.facts.answer_or_empty(file)
+            if has(facts, 'd') && has(facts, 'x') { return .Some(if is_command { .AutoDirectory } else { .Path }) }
+        }
+    }
+    if !place.is_last || place.to != place.len || place.in_alias || shell.settings.is_finished { return .None }
+    // Reading a whole directory can take long, so this comes last, and only if it can matter.
+    if file.is_none() || !is_in_directory(shell, path, mut found) || found.questions.are_urgent { return .None }
+    if shell.holds(if is_command { .CommandPrefix } else { .Prefix }, path, mut found) { .Some(.PathPrefix) } else { .None }
+}
+
+/// Whether the directory that would hold the file exists.
+priv fn is_in_directory(shell: Shell, path: [u8], mut found: Found) -> bool {
+    let end = path.len()
+    while end > 0 && path[end - 1] == '/' { end -= 1 }
+    while end > 0 && path[end - 1] != '/' { end -= 1 }
+    if end == 0 { return true }
+    while end > 1 && path[end - 1] == '/' { end -= 1 }
+    has(shell.facts.answer_or_empty(shell.ask(.File, path[..end], mut found)), 'd')
+}
+
+priv fn joined(directory: [u8], path: [u8]) -> std.bytes.Bytes {
+    let whole = std.bytes.Bytes.with_capacity(directory.len() + 1 + path.len())
+    whole.push_bytes(directory)
+    whole.push_byte('/')
+    whole.push_bytes(path)
+    whole
+}
+
+/// Whether the file is in a directory of `ZSH_HIGHLIGHT_DIRS_BLACKLIST`, or is one.
+priv fn is_blacklisted(shell: Shell, path: [u8], mut found: Found) -> bool {
+    let blacklist = shell.facts.answer_or_empty(shell.settings.blacklist)
+    if blacklist.is_empty() { return false }
+    let whole = if path[0] == '/' {
+        normalized(path)
+    } else {
+        normalized(joined(shell.facts.value(shell.ask(.Value, b"PWD", mut found)), path))
+    }
+    while !whole.is_empty() {
+        let at: u64 = 0
+        while next_field(blacklist, mut at) is .Some(entry) { if entry.eq(whole) { return true } }
+        whole.truncate(std.bytes.rfind_byte(whole, '/') ?? 0)
+    }
+    false
+}
+
+/// The absolute path without `.`, `..` and repeated slashes, as `${path:a}` gives it, but empty for `/`.
+priv fn normalized(path: [u8]) -> std.bytes.Bytes {
+    let whole = std.bytes.Bytes.with_capacity(path.len())
+    let at: u64 = 0
+    while at < path.len() {
+        let end = std.bytes.find_byte(path, at, path.len(), '/')
+        let name = path[at..end]
+        if name.eq(b"..") {
+            whole.truncate(std.bytes.rfind_byte(whole, '/') ?? 0)
+        } else if !name.is_empty() && !name.eq(b".") {
+            whole.push_byte('/')
+            whole.push_bytes(name)
+        }
+        at = end + 1
+    }
+    whole
+}
+
+/// Styles the slashes in a path if the user has given them a look of their own.
+priv fn highlight_path_separators(shell: Shell, word: [u8], style: Style, origin: u64, mut found: Found) {
+    let separator: Style = match style {
+        .Path => .PathSeparator,
+        .PathPrefix => .PathPrefixSeparator,
+        _ => return,
+    }
+    let settings = shell.facts.answer_or_empty(shell.settings.styles)
+    let spec = spec_of(separator, settings)
+    if spec.is_empty() || spec == spec_of(style, settings) { return }
+    for at in 0..word.len() { if word[at] == '/' { found.add(origin + at, origin + at + 1, separator) } }
+}

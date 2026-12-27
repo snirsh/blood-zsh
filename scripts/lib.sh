@@ -34,7 +34,7 @@ link_module() {
     -I"$ROOT/include" -I"$headers" -I"$headers/Src" \
     -Wl,-exported_symbol,_setup_ -Wl,-exported_symbol,_features_ -Wl,-exported_symbol,_enables_ \
     -Wl,-exported_symbol,_boot_ -Wl,-exported_symbol,_cleanup_ -Wl,-exported_symbol,_finish_ \
-    "$ROOT/shim/zsh_shim.c" "$1" -o "$2.$$"
+    "$ROOT/shim/zsh_shim.c" "$ROOT/shim/facts.c" "$1" -o "$2.$$"
   problem=$(verify_module "$2.$$")
   if [ -n "$problem" ]; then
     rm -f "$2.$$"

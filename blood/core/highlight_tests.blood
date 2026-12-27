@@ -1,27 +1,295 @@
 namespace blood_zsh.core
 
-priv fn highlighted(buffer: [u8]) -> str fails { std.Malformed } {
+/// The regions of `line` as `text[style]` pairs, once every question is answered from `world`: one fact
+/// per line, `LETTER TEXT = ANSWER`. In lists the items have a space between them; `·` is a space inside
+/// an item and `¶` a newline. Words split at spaces unless `world` says otherwise, and what it does not
+/// mention does not exist.
+priv fn shown(line: str, world: str) -> str fails { std.Malformed } {
+    shown_after("", line, world)?
+}
+
+/// The same for a line that goes on after `before`, which the user cannot edit any more.
+priv fn shown_after(before: str, line: str, world: str) -> str fails { std.Malformed } {
+    let rows = rows("${before}${line}", before.len(), "${NAMES}\n${world}\n${WORLD}")?
+    let marked = ""
+    for row in rows.lines() {
+        let fields = row.split(" ")
+        let from = std.num.parse_u64(fields[0]) ?? 0
+        let to = std.num.parse_u64(fields[1]) ?? 0
+        marked.push("${chars(line, from, to)}[${fields[2]}] ")
+    }
+    marked.trim()
+}
+
+/// What `highlight` writes in the end.
+priv fn rows(line: str, hidden: u64, world: str) -> str fails { std.Malformed } {
+    let known = std.bytes.Bytes.new()
+    let reply = std.bytes.Bytes.new()
+    while !highlight(line, hidden, known, mut reply)? {
+        answer(reply, world, mut known)?
+        reply.clear()
+    }
+    reply.to_str()?
+}
+
+/// The characters of `line` from `from` to `to`.
+priv fn chars(line: str, from: u64, to: u64) -> str {
+    let part = ""
+    let at: u64 = 0
+    for c in line.chars() {
+        if at >= from && at < to { part.push_scalar(c) }
+        at += 1
+    }
+    part
+}
+
+/// Adds an answer to `known` for each question, as the shim does.
+priv fn answer(questions: [u8], world: str, mut known: std.bytes.Bytes) fails { std.Malformed } {
+    let at: u64 = 0
+    while at < questions.len() {
+        let kind = questions[at]
+        at += 1
+        let .Some(bytes) = next_field(questions, mut at) else { fail std.Malformed { at } }
+        let text = std.bytes.to_str(bytes)?
+        // A question asked twice would never end.
+        assert !std.slice.any(Facts.parse(known)?.list, { fact => fact.letter == kind && fact.text.eq(bytes) })
+        known.push_byte(kind)
+        push_field(mut known, bytes)
+        let stated = lookup(world, kind, text.replace("\n", "¶"))
+        if kind == 'w' || kind == 'v' || (kind == 'p' && stated.is_some()) {
+            let list = std.bytes.Bytes.new()
+            if kind == 'p' { push_field(mut list, b"") }
+            for item in (stated ?? if kind == 'w' { text } else { "" }).split(" ") {
+                if !item.is_empty() { push_field(mut list, item.replace("·", " ").replace("¶", "\n")) }
+            }
+            push_field(mut known, list)
+        } else if kind == 'm' && stated.is_none() {
+            let lengths = std.bytes.Bytes.new()
+            for lead in std.bytes.of_str(text) { if lead < 128 || lead >= 192 { lengths.push_byte(std.text.scalar_len(lead).to_u8()) } }
+            push_field(mut known, lengths)
+        } else {
+            push_field(mut known, stated ?? if kind == 'e' { text } else { "" })
+        }
+    }
+}
+
+priv fn push_field(mut out: std.bytes.Bytes, text: [u8]) {
+    out.push_u32_le(text.len().to_u32())
+    out.push_bytes(text)
+}
+
+priv fn lookup(world: str, kind: u8, text: str) -> Option<str> {
+    for fact in world.lines() {
+        let line = "${fact.trim()} "
+        if line.byte(0) != kind { continue }
+        let equals = line.find(" := ") ?? line.len()
+        if line[2..equals] == text { return .Some(line[equals + 4..].trim().clone()) }
+    }
+    .None
+}
+
+/// What most tests have in common.
+const WORLD: str = """
+    o autocd equals globassign ignorebraces ignoreclosebraces interactivecomments multifuncdef multios rcquotes := 010000110
+    v histchars := !^#
+    t ls := command
+    t cat := command
+    t echo := builtin
+    t f := function
+    t if := reserved
+    t then := reserved
+    t fi := reserved
+    t { := reserved
+    t } := reserved
+    t sudo := command
+    t ll := alias
+    u ll := none
+    a ll := ls -l
+    w ls -l := ls -l
+    f / := edx
+    f /tmp := edx
+    f /tmp/a := e
+    x /tm := 1
+    """
+
+/// Gives each style its own name as its look, except `default`, which is around most arguments.
+const NAMES: str = "v ZSH_HIGHLIGHT_STYLES := unknown-token unknown-token reserved-word reserved-word suffix-alias suffix-alias global-alias global-alias alias alias builtin builtin function function command command precommand precommand commandseparator commandseparator autodirectory autodirectory path path path_prefix path_prefix path_pathseparator none globbing globbing history-expansion history-expansion command-substitution-quoted command-substitution-quoted command-substitution-unquoted command-substitution-unquoted command-substitution-delimiter-quoted delimiter-quoted command-substitution-delimiter-unquoted delimiter-unquoted process-substitution process-substitution process-substitution-delimiter process-delimiter arithmetic-expansion arithmetic-expansion single-hyphen-option single-hyphen-option double-hyphen-option double-hyphen-option back-quoted-argument back-quoted back-quoted-argument-unclosed back-quoted-unclosed back-quoted-argument-delimiter back-quoted-delimiter single-quoted-argument single-quoted single-quoted-argument-unclosed single-quoted-unclosed double-quoted-argument double-quoted double-quoted-argument-unclosed double-quoted-unclosed dollar-quoted-argument dollar-quoted dollar-quoted-argument-unclosed dollar-quoted-unclosed rc-quote rc-quote dollar-double-quoted-argument dollar-in-quotes back-double-quoted-argument backslash-in-quotes back-dollar-quoted-argument backslash-in-dollar assign assign redirection redirection comment comment named-fd named-fd numeric-fd numeric-fd"
+
+test "commands by what they are" {
+    assert shown("ls x", "")? == "ls[command]"
+    assert shown("echo x", "")? == "echo[builtin]"
+    assert shown("f x", "")? == "f[function]"
+    assert shown("nope x", "")? == "nope[unknown-token]"
+    assert shown("/tmp/a", "t /tmp/a := command")? == "/tmp/a[command]"
+    assert shown("a.txt", "t a.txt := suffix alias")? == "a.txt[suffix-alias]"
+}
+
+test "an alias is as good as the command it stands for" {
+    assert shown("ll x", "")? == "ll[alias]"
+    assert shown("oops x", "t oops := alias\na oops := nope")? == "oops[unknown-token]"
+    assert shown("loop x", "t loop := alias\na loop := loop -v\nu loop := command")? == "loop[alias]"
+    assert shown("G ls", "t G := global alias\ng G := 1")?.starts_with("G[global-alias]")
+}
+
+test "each command of a line" {
+    assert shown("ls ; nope", "")? == "ls[command] ;[commandseparator] nope[unknown-token]"
+    assert shown("ls | echo && f", "")? ==
+        "ls[command] |[commandseparator] echo[builtin] &&[commandseparator] f[function]"
+    assert shown("if ls ; then echo ; fi", "")? ==
+        "if[reserved-word] ls[command] ;[commandseparator] then[reserved-word] echo[builtin] ;[commandseparator] fi[reserved-word]"
+    assert shown("ls\necho", "w ls¶echo := ls ; echo")? == "ls[command] \n[commandseparator] echo[builtin]"
+    assert shown("fi", "")? == "fi[unknown-token]"
+}
+
+test "commands that take a command" {
+    assert shown("sudo ls", "")? == "sudo[precommand] ls[command]"
+    assert shown("sudo -u root ls", "")? == "sudo[precommand] -u[single-hyphen-option] ls[command]"
+    assert shown("sudo -n nope", "")? == "sudo[precommand] -n[single-hyphen-option] nope[unknown-token]"
+}
+
+test "options" {
+    assert shown("ls -l --all -", "")? == "ls[command] -l[single-hyphen-option] --all[double-hyphen-option] -[single-hyphen-option]"
+}
+
+test "paths, and beginnings of paths in the last word" {
+    assert shown("ls /tmp x", "")? == "ls[command] /tmp[path]"
+    assert shown("ls /tm", "")? == "ls[command] /tm[path_prefix]"
+    assert shown("ls /tm x", "")? == "ls[command]"
+    assert shown("ls /tm", "v WIDGET := zle-line-finish")? == "ls[command]"
+    assert shown("ls ~/a", "e ~/a := /tmp/a")? == "ls[command] ~/a[path]"
+    assert shown("/tmp", "o autocd equals globassign ignorebraces ignoreclosebraces interactivecomments multifuncdef multios rcquotes := 110000110")? ==
+        "/tmp[autodirectory]"
+}
+
+test "quotes" {
+    assert shown("echo 'a'", "")? == "echo[builtin] 'a'[single-quoted]"
+    assert shown("echo 'a", "")? == "echo[builtin] 'a[single-quoted-unclosed]"
+    assert shown("echo \"a\"", "")? == "echo[builtin] \"a\"[double-quoted]"
+    assert shown("echo \"a", "")? == "echo[builtin] \"a[double-quoted-unclosed]"
+    assert shown("echo \"$$x\\n\\$$\"", "")? ==
+        "echo[builtin] \"$$x\\n\\$$\"[double-quoted] $$x[dollar-in-quotes] \\$$[backslash-in-quotes]"
+    assert shown("echo $$'\\n'", "")? == "echo[builtin] $$'\\n'[dollar-quoted] \\n[backslash-in-dollar]"
+}
+
+test "substitutions are highlighted inside" {
+    assert shown("echo $$(ls nope)", "w echo $$(ls nope) := echo $$(ls·nope)\nw ls nope) := ls nope )")? ==
+        "echo[builtin] $$(ls nope)[command-substitution-unquoted] $$([delimiter-unquoted] ls[command] )[delimiter-unquoted]"
+    assert shown("cat <(nope)", "w nope) := nope )")? ==
+        "cat[command] <(nope)[process-substitution] <([process-delimiter] nope[unknown-token] )[process-delimiter]"
+    assert shown("echo `ls`", "")? ==
+        "echo[builtin] `ls`[back-quoted] `[back-quoted-delimiter] ls[command] `[back-quoted-delimiter]"
+    assert shown("echo $$((1+2))", "")? == "echo[builtin] $$((1+2))[arithmetic-expansion]"
+}
+
+test "redirections, assignments, patterns and history" {
+    assert shown("ls > /tmp/a", "")? == "ls[command] >[redirection] /tmp/a[path]"
+    assert shown("a=b ls", "")? == "a=b[assign] ls[command]"
+    assert shown("ls *.c", "")? == "ls[command] *[globbing]"
+    assert shown("echo !!", "")? == "echo[builtin] !![history-expansion]"
+    assert shown("ls # x", "w ls # x := ls #·x\no autocd equals globassign ignorebraces ignoreclosebraces interactivecomments multifuncdef multios rcquotes := 010001110")? ==
+        "ls[command] # x[comment]"
+}
+
+test "a parameter in command position counts as its words" {
+    assert shown("$$cmd x", "p cmd := ls -l\nu ls := command")? == "$$cmd[command]"
+    assert shown("$$cmd x", "p cmd := nope")? == "$$cmd[unknown-token]"
+}
+
+test "offsets count characters of the buffer" {
+    assert shown("echo 'é' /tmp", "")? == "echo[builtin] 'é'[single-quoted] /tmp[path]"
+    assert shown_after("echo 'a\n", "é' /tmp", "w echo 'a¶é' /tmp := echo 'a¶é' /tmp")? ==
+        "é'[single-quoted] /tmp[path]"
+    assert rows("nope 'é'", 0, "m nope 'é' :=")? == "0 4 fg=red,bold\n5 9 fg=yellow\n"
+}
+
+test "looks" {
+    assert rows("ls x", 0, WORLD)? == "0 2 fg=green\n"
+    assert rows("ls /tmp", 0, "v ZSH_HIGHLIGHT_STYLES := command none path fg=1\n${WORLD}")? == "3 7 fg=1\n"
+    // Styles without a setting of their own follow a more general one.
+    assert rows("ls x", 0, "v ZSH_HIGHLIGHT_STYLES := arg0 bold\n${WORLD}")? == "0 2 bold\n"
+    // A line break would look like a region of its own.
+    assert rows("ls x", 0, "v ZSH_HIGHLIGHT_STYLES := command bold¶0·9·bold\n${WORLD}")? == ""
+}
+
+test "what turns highlighting off" {
+    assert rows("ls x", 0, "v ZSH_HIGHLIGHT_MAXLENGTH := 3\n${WORLD}")? == ""
+    assert rows("ls x", 0, "v ZSH_HIGHLIGHT_MAXLENGTH := 4\n${WORLD}")? == "0 2 fg=green\n"
+    for (limit, is_on) in [("·4·", true), ("4.9", true), ("3.9", false), ("", true), ("99999999999999999999", true), ("9x", false), ("-1", false)] {
+        assert rows("ls x", 0, "v ZSH_HIGHLIGHT_MAXLENGTH := ${limit}\n${WORLD}")? == if is_on { "0 2 fg=green\n" } else { "" }
+    }
+    // What counts is the characters of the buffer, not its bytes or the lines before it.
+    assert rows("ls é ; ls é", 8, "v ZSH_HIGHLIGHT_MAXLENGTH := 4\n${WORLD}")? == "0 2 fg=green\n"
+    assert rows("ls x", 0, "v CONTEXT := vared\n${WORLD}")? == ""
+    assert rows("ls x", 0, "v CONTEXT := select\n${WORLD}")? == ""
+    assert rows("", 0, WORLD)? == ""
+}
+
+test "only what can be on the screen gets regions" {
+    let screen = "v LINES := 1\nv COLUMNS := 4"
+    let line = ""
+    let text = ""
+    let words = ""
+    for _ in 0..300 {
+        line.push("ls\n")
+        text.push("ls¶")
+        words.push("ls ; ")
+    }
+    let world = "w ${text} := ${words}\n${WORLD}"
+    // 100 rows on each side of the cursor, which is in row 150.
+    let middle = rows(line, 0, "${screen}\nv CURSOR := 450\n${world}")?
+    assert middle.starts_with("150 152 fg=green\n") && middle.ends_with("\n750 752 fg=green\n")
+    // The buffer starts in row 100, and so does what the cursor counts from.
+    let rest = rows(line, 300, "${screen}\nv CURSOR := 0\n${world}")?
+    assert rest.starts_with("0 2 fg=green\n") && rest.ends_with("\n300 302 fg=green\n")
+    // A row ends where the screen does, too. An `é` may take no column.
+    let one = "echo"
+    let two = "echo"
+    for _ in 0..300 {
+        one.push(" 'a'")
+        two.push(" 'é'")
+    }
+    assert rows(one, 0, "${screen}\nv CURSOR := 0\n${WORLD}")?.ends_with("\n401 404 fg=yellow\n")
+    assert rows(two, 0, "${screen}\nv CURSOR := 0\n${WORLD}")?.ends_with("\n533 536 fg=yellow\n")
+}
+
+test "which letters a name can have is up to the shell" {
+    assert shown("é=1 ls", "n é=1 := é")? == "é=1[assign] ls[command]"
+    assert shown("é=1 ls", "")? == "é=1[unknown-token]"
+    assert shown("aé+=1", "n aé+=1 := aé")? == "aé+=1[assign]"
+}
+
+test "a line that grows without end gets no colours" {
+    let world = WORLD.clone()
+    for level in 1..40 {
+        let next = "a${level + 1}"
+        world = "${world}\nt a${level} := alias\na a${level} := ${next};${next}\nw ${next};${next} := ${next} ; ${next}"
+    }
+    assert rows("ls ; a1", 0, world)? == ""
+    assert rows("ls ; a35", 0, world)? == "0 2 fg=green\n5 8 fg=red,bold\n"
+}
+
+test "what ZLE highlights itself stays on top" {
+    let selected = "v REGION_ACTIVE := 1\nv MARK := 3\nv CURSOR := 1"
+    assert rows("ls x", 0, "${selected}\n${WORLD}")? == "0 2 fg=green\n1 3 standout\n"
+    assert rows("ls x", 0, "${selected}\nv KEYMAP := vicmd\n${WORLD}")? == "0 2 fg=green\n1 4 standout\n"
+    assert rows("ls x", 0, "${selected}\nv zle_highlight := region:bold\n${WORLD}")? == "0 2 fg=green\n1 3 bold\n"
+    assert rows("ls x", 0, "${selected}\nv zle_highlight := none\n${WORLD}")? == "0 2 fg=green\n"
+    // `none` only turns off the defaults.
+    assert rows("ls x", 0, "${selected}\nv zle_highlight := region:fg=1 region:bold none\n${WORLD}")? == "0 2 fg=green\n1 3 bold\n"
+    assert rows("ls\nx", 0, "v REGION_ACTIVE := 2\nv MARK := 1\nv CURSOR := 1\nw ls¶x := ls ; x\n${WORLD}")? ==
+        "0 2 fg=green\n3 4 fg=red,bold\n0 2 standout\n"
+}
+
+test "facts that make no sense are refused" {
     let out = std.bytes.Bytes.new()
-    highlight(buffer, mut out)
-    out.to_str()?
+    for bad in ["?", "t", "t\x01", "t\x01\x00\x00\x00", "t\x00\x00\x00\x00\x09\x00\x00\x00x"] {
+        let refused = try { let _ = highlight(b"ls", 0, bad, mut out)?; false } catch { std.Malformed { .. } => true }
+        assert refused
+    }
 }
 
-test "highlight finds no region without a word" {
-    assert highlighted(b"")? == ""
-    assert highlighted(b" \t\n")? == ""
-}
-
-test "highlight underlines the first word" {
-    assert highlighted(b"echo hi")? == "0 4 underline\n"
-    assert highlighted(b"  ls")? == "2 4 underline\n"
-}
-
-test "highlight counts characters, not bytes" {
-    assert highlighted(b"h\xc3\xa9\xf0\x9f\xa9\xb8 x")? == "0 3 underline\n"
-}
-
-test "highlight counts each malformed or NUL byte as one character" {
-    assert highlighted(b"a\xffb")? == "0 3 underline\n"
-    assert highlighted(b"\xe2\x82 x")? == "0 2 underline\n"
-    assert highlighted(b"a\x00b c")? == "0 3 underline\n"
+test "the first round asks what it can" {
+    let out = std.bytes.Bytes.new()
+    assert !highlight(b"ls", 0, b"", mut out)?
+    assert out.len() > 0
 }

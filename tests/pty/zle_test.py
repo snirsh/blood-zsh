@@ -8,6 +8,7 @@ run only those.
 
 import concurrent.futures.process
 import fcntl
+import glob
 import os
 import pathlib
 import pty
@@ -27,6 +28,7 @@ import traceback
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 ZSH = os.environ.get("ZSH_BIN", "/bin/zsh")
+PATH = "/usr/bin:/bin"
 TIMEOUT = 10
 TEST_LIMIT = 120
 ALEF = "\u05d0"  # a character of two bytes
@@ -44,7 +46,9 @@ zmodload zsh/parameter zsh/zleparameter zsh/mapfile
 # together with the ones before it, and while keys wait, the glue looks nothing up.
 test-dump() {
   emulate -L zsh
-  (( $#POSTDISPLAY || ! $+widgets[zle-line-pre-redraw] )) || zle zle-line-pre-redraw -f nolast -Nw
+  # Waiting for this widget's keys, ZLE may have drawn the line without colours.
+  (( $#POSTDISPLAY && ${#${(M)region_highlight:#*=blood-zsh}} || ! $+widgets[zle-line-pre-redraw] )) ||
+    zle zle-line-pre-redraw -f nolast -Nw
   print -rn -- "$BUFFER" > $ZDOTDIR/buffer
   print -rn -- "$POSTDISPLAY" > $ZDOTDIR/postdisplay
   print -rn -- $CURSOR > $ZDOTDIR/cursor
@@ -91,11 +95,36 @@ def grey(buffer, suggestion, encoding="utf-8"):
     return b"%d %d fg=8 memo=blood-zsh-suggestion" % (start, start + length) if suggestion else b""
 
 
-def underline(buffer):
-    """The M2 region for `buffer`. `surrogateescape` maps a malformed byte to one character, like ZLE."""
-    text = buffer.decode("utf-8", "surrogateescape")
-    word = re.search(r"[^ \t\n]+", text)
-    return b"%d %d underline memo=blood-zsh" % word.span() if word else b""
+def colours(buffer, directory=ROOT / "none"):
+    """The regions of a simple line in `directory`: one command, then words without quotes and the like."""
+    text = buffer.decode()
+    assert re.fullmatch(r"[\w!/ .-]*", text), f"no model for {text!r}: say what to expect"
+    found = []
+    for word in re.finditer(r"[^ ]+", text):
+        if not found:
+            known = word[0] in ("cd", "echo", "print", "true") or shutil.which(word[0], path=PATH)
+            found.append((*word.span(), "fg=green" if known else "fg=red,bold"))
+        elif glob.glob(str(directory / glob.escape(word[0])) + ("*" if word.end() == len(text) else "")):
+            found.append((*word.span(), "underline"))
+        found += [(bang.start(), bang.start() + 1, "fg=blue") for bang in re.finditer(r"!(?=[^ ])", text)
+                  if word.start() <= bang.start() < word.end()]
+    return found
+
+
+def regions(found, memo="blood-zsh"):
+    return b"\n".join(b"%d %d %s memo=%s" % (start, end, look.encode(), memo.encode()) for start, end, look in found)
+
+
+def look(*parts):
+    """Regions from the parts of a line, each with its look or None. Inner regions come as nested parts."""
+    found, at = [], 0
+    for text, spec, *inner in parts:
+        if spec:
+            found.append((at, at + len(text), spec))
+        for start, end, inner_spec in inner:
+            found.append((at + start, at + end, inner_spec))
+        at += len(text)
+    return found
 
 
 class Shell:
@@ -109,14 +138,16 @@ class Shell:
         (self.home / "glue.zsh").symlink_to(ROOT / "zsh/blood-zsh.zsh")
         (self.home / "history").write_text(history)
         (self.home / "setup.zsh").write_text(SETUP)
+        self.work = self.home / "work"  # an empty directory, so that no word names a file by chance
+        self.work.mkdir()
         self.output = b""
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
-            os.chdir(self.home)
+            os.chdir(self.work)
             home = str(self.home)
             os.execve(ZSH, ["zsh", "-f", "-i"], {
                 "HOME": home, "ZDOTDIR": home, "TERM": "xterm-256color",
-                "LC_ALL": locale, "PATH": "/usr/bin:/bin",
+                "LC_ALL": locale, "PATH": PATH,
             })
         try:
             fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
@@ -214,14 +245,27 @@ class Shell:
         self.finished(b"\x18d")
         return {name: self.file(name) for name in ("buffer", "postdisplay", "cursor", "highlights", "past")}
 
-    def check_shown(self, buffer, suggestion=None, cursor=None, encoding="utf-8"):
-        """The live buffer is `buffer`, and the display shows `suggestion` (default: from HISTORY) after it."""
+    def check_shown(self, buffer, suggestion=None, cursor=None, encoding="utf-8", found=None):
+        """The live buffer is `buffer`, and the display shows `suggestion` (default: from HISTORY) after it.
+
+        The regions are `found` (default: those of the model). If that is "any", they only have to make sense.
+        """
         if suggestion is None:
             suggestion = rest_of_newest(buffer)
         state = self.state()
         equal((state["buffer"], state["postdisplay"]), (buffer, suggestion))
-        regions = underline(buffer), grey(buffer, suggestion, encoding)
-        equal(state["highlights"], b"\n".join(region for region in regions if region))
+        suggested = grey(buffer, suggestion, encoding)
+        if found == "any":
+            rows = state["highlights"].split(b"\n") if state["highlights"] else []
+            if suggested:
+                equal(rows.pop(), suggested)
+            length = len(buffer.decode(encoding, "surrogateescape"))
+            for row in rows:
+                start, end, _, memo = row.split(b" ")
+                assert int(start) < int(end) <= length and memo == b"memo=blood-zsh", (row, length)
+        else:
+            rows = regions(colours(buffer, self.work) if found is None else found), suggested
+            equal(state["highlights"], b"\n".join(row for row in rows if row))
         if cursor is not None:
             equal(int(state["cursor"]), cursor)
 
@@ -254,7 +298,7 @@ class Shell:
 def run_script(script):
     """Runs `script` in a non-interactive zsh and returns its stdout and stderr."""
     with tempfile.TemporaryDirectory(prefix="blood-zsh-pty.") as home:
-        env = {"HOME": home, "ZDOTDIR": home, "PATH": "/usr/bin:/bin", "TERM": "xterm"}
+        env = {"HOME": home, "ZDOTDIR": home, "PATH": PATH, "TERM": "xterm"}
         result = subprocess.run([ZSH, "-f", "-c", script], env=env, capture_output=True, timeout=TIMEOUT)
     return result.stdout, result.stderr
 
@@ -283,9 +327,9 @@ def test_suggests_while_typing():
             shell.settle(key)
             shell.widget('print -rn -- "$BUFFER|$POSTDISPLAY" > $ZDOTDIR/now')
             equal(shell.file("now"), shown)
-        # What the user sees: ^L redraws the line, with the suggestion in grey and `echo` underlined.
+        # What the user sees: ^L redraws the line, with the suggestion in grey and `echo` in green.
         raw = shell.screen_after(b"\x0c", b"READY> echo hi there everyone")
-        assert re.search(rb"\x1b\[4mecho\x1b\[(24|0)?m", raw), raw
+        assert re.search(rb"\x1b\[32mecho\x1b\[(39|0)?m", raw), raw
         assert re.search(rb"hi\x1b\[(90|38;5;8)m there everyone\x1b\[(39|0)?m", raw), raw
 
 
@@ -336,6 +380,59 @@ def test_suggests_from_the_live_history():
             shell.check_shown(b"echo hi", entry[7:])
             shell.send(b"\x15")
             shell.run(":")
+
+
+def test_forgets_what_the_history_lacked():
+    # zsh gives the number of a line that it does not keep to the next one.
+    with Shell(before="setopt hist_ignore_space", history="") as shell:
+        for line in (b" true secret", b"true zebra"):
+            for key in line:
+                shell.send(bytes([key]))
+                shell.state()
+            starts = shell.output.count(ZLE_STARTED)
+            shell.send(b"\n")
+            shell.wait_for_zle(starts)
+        shell.send(b"true")
+        shell.check_shown(b"true", b" zebra")
+
+
+def test_remembers_what_the_history_lacks():
+    # That holds only while the history and the settings stay the same, and the line starts with the same text.
+    with Shell(before="calls=0; blood_suggest() { (( ++calls )); builtin blood_suggest }") as shell:
+        def lookups():
+            shell.widget("print -rn -- $calls > $ZDOTDIR/calls; calls=0")
+            return int(shell.file("calls"))
+        shell.send(b"echo x")
+        shell.check_shown(b"echo x", b"")
+        lookups()
+        shell.send(b"yz")
+        shell.check_shown(b"echo xyz", b"")
+        equal(lookups(), 0)
+        shell.send(b"\x7f\x7f\x7fh")
+        shell.check_shown(b"echo h", b"i there everyone")
+        shell.send(b"\x15")
+        same_number = "repeat $HISTCMD print 'echo xyz 1' >> new; fc -p $PWD/new"  # and so the same HISTCMD
+        for change, suggestion in ((same_number, b"z 1"), ("print -rs -- 'echo xyz 2'", b"z 2")):
+            shell.send(b"echo x")
+            shell.check_shown(b"echo x", b"")
+            shell.widget(change)
+            shell.send(b"y")
+            shell.check_shown(b"echo xy", suggestion)
+            shell.widget("[[ $HISTFILE != */new ]] || fc -P")
+            shell.send(b"\x15")
+        # An entry that equals the line hides longer ones, but only until the user goes on.
+        shell.widget("print -rs -- 'echo hi'")
+        shell.load_buffer(b"echo hi")
+        shell.check_shown(b"echo hi", b"")
+        shell.send(b"\x05 ")
+        shell.check_shown(b"echo hi ", b"there everyone")
+        shell.send(b"\x15")
+        shell.run("ZSH_AUTOSUGGEST_HISTORY_IGNORE='echo x*'")
+        shell.send(b"echo x")
+        shell.check_shown(b"echo x", b"")
+        shell.widget("ZSH_AUTOSUGGEST_HISTORY_IGNORE=")
+        shell.send(b"y")
+        shell.check_shown(b"echo xy", b"z 2")
 
 
 def test_searches_a_long_history():
@@ -433,7 +530,7 @@ def test_accepts_only_when_asked():
             equal((state["buffer"], state["postdisplay"]), (b"echo hi", b"theirs"))
         shell.send(b"!")
         state = shell.state()
-        equal((state["postdisplay"], state["highlights"]), (b"theirs", underline(b"echo")))
+        equal((state["postdisplay"], state["highlights"]), (b"theirs", regions(colours(b"echo hi!"))))
         raw = shell.screen_after(b"\n", b"hi!\r\n")  # not even when the line is done
         assert not re.search(rb"\x1b\[K| {4}", raw.split(b"\nhi!")[0]), raw
         shell.send(b"echo hi!")
@@ -469,7 +566,7 @@ def test_accepts_where_zle_runs_inside_functions():
     with Shell(before=before) as shell:
         shell.screen_after(b"ask\n", b"ASK> ")
         shell.send(b"echo hi")
-        shell.check_shown(b"echo hi")
+        shell.check_shown(b"echo hi", found=[])  # what vared edits is no command
         shell.send(b"\x05")
         shell.screen_after(b"\n", b"\ngot echo hi there everyone\r\n")
         shell.run("zle -N edit; bindkey '^Xg' edit '^Xc' autosuggest-clear")
@@ -647,7 +744,9 @@ def test_completion_updates_the_suggestion():
         shell.send(b"cat hid")
         shell.check_shown(b"cat hid", b"")
         shell.send(b"\t")
-        shell.check_shown(b"cat hidden-file ", b"| sort")
+        # The space is a suffix, which the next key may take back.
+        shell.check_shown(b"cat hidden-file ", b"| sort",
+                          found=[(0, 3, "fg=green"), (4, 15, "underline"), (15, 16, "bold")])
 
 
 def test_completion_menus_hide_the_suggestion():
@@ -664,9 +763,10 @@ def test_completion_menus_hide_the_suggestion():
             menu = b"".join(shell.settle(b"\t") for _ in range(3))  # lists, then picks one after the other
             assert b"&&" not in re.sub(rb"\x1b\[90m.*?\x1b\[39m", b"", menu), menu
             shell.send(b"\n")
-            shell.check_shown(b"cd Downloads/", b"old && ls")
+            shell.check_shown(b"cd Downloads/", b"old && ls",
+                              found=[(0, 2, "fg=green"), (3, 13, "underline"), (12, 13, "bold")])
             shell.send(b"\x05")
-            shell.check_shown(b"cd Downloads/old && ls", b"")
+            shell.check_shown(b"cd Downloads/old && ls", b"", found=[(0, 2, "fg=green"), (20, 22, "fg=green")])
             shell.send(b"\x15")
             shell.run("autoload -Uz compinit; compinit -u -d $ZDOTDIR/dump")  # makes the widgets afresh
         # The key that ends the menu does not get what the menu hid.
@@ -674,7 +774,8 @@ def test_completion_menus_hide_the_suggestion():
         shell.settle(b"\t")
         assert b"cd Documents/" in plain(shell.settle(b"\t"))
         shell.send(b"\0")
-        shell.check_shown(b"cd Documents/", b"new && ls")
+        shell.check_shown(b"cd Documents/", b"new && ls",
+                          found=[(0, 2, "fg=green"), (3, 13, "underline"), (12, 13, "bold")])
         shell.send(b"\x15")
         # What zsh and compinit treat specially is still a completion widget: compdump saves those, and in
         # a menu, ^Xn goes on to the next tag.
@@ -767,7 +868,7 @@ def test_settings():
             shell.send(b"echo hi")
             shell.check_shown(b"echo hi", want)
             shell.send(b"\x15")
-        assert not (shell.home / "pwned").exists()
+        equal(list(shell.work.iterdir()), [])
         # The widget lists can change at any time, and may name widgets that do not exist.
         shell.run("unset ZSH_AUTOSUGGEST_HISTORY_IGNORE; ZSH_AUTOSUGGEST_ACCEPT_WIDGETS=(backward-char no-such); "
                   "ZSH_AUTOSUGGEST_EXECUTE_WIDGETS=(end-of-line); ZSH_AUTOSUGGEST_CLEAR_WIDGETS+=(self-insert)")
@@ -1157,7 +1258,8 @@ def test_reload_is_idempotent():
         equal(shell.file("unloaded-again"), shell.file("unloaded"))
         # Unloading leaves the module_path entry and the settings, and restores the rest.
         initial, unloaded = (shell.file(name).decode().splitlines() for name in ("initial", "unloaded"))
-        left = [line for line in unloaded if line not in initial and "ZSH_AUTOSUGGEST_" not in line]
+        left = [line for line in unloaded if line not in initial 
+                and not re.search("ZSH_(AUTOSUGGEST|HIGHLIGHT)_", line)]
         equal(left, [str(ROOT / "build")])
         equal([line for line in initial if line not in unloaded], [])
 
@@ -1214,6 +1316,14 @@ def test_failures_do_not_end_the_shell():
         shell.exit()
 
 
+def test_a_failed_highlight_does_not_end_the_shell():
+    # Other plugins call it outside of the glue's hooks, where err_exit counts.
+    other = "; other() { _zsh_highlight }; zle -N other; bindkey '^Xo' other; setopt err_exit"
+    with Shell(before=USE_FAULTY_BLOOD + other) as shell:
+        shell.send(b"trap\x18o")
+        equal(shell.state()["buffer"], b"trap")
+
+
 def test_loads_before_zle_does():
     # In a .zshrc the glue runs before zsh loads ZLE itself.
     script = f"{shlex.quote(str(ROOT / 'zsh/blood-zsh.zsh'))}; print $? $+widgets[autosuggest-accept]"
@@ -1222,8 +1332,7 @@ def test_loads_before_zle_does():
 
 def test_a_failed_load_leaves_nothing():
     with Shell(load=False) as shell:
-        (shell.home / "zsh").mkdir()
-        shutil.copy(ROOT / "zsh/blood-zsh.zsh", shell.home / "zsh")  # no build/ next to it
+        shutil.copytree(ROOT / "zsh", shell.home / "zsh")  # no build/ next to it
         shell.run("source $ZDOTDIR/zsh/blood-zsh.zsh; print -r -- $? ${(M)${(k)functions}:#*blood*} "
                   "${(M)${(k)parameters}:#ZSH_AUTO*} > $ZDOTDIR/failed")
         equal(shell.file("failed"), b"1\n")
@@ -1255,7 +1364,7 @@ def test_unloading_the_module_alone_clears_the_display():
         shell.widget("region_highlight+=(%s)" % " ".join(f"'{line}'" for line in others.decode().split("\n")))
         # Redraws replace this module's regions and keep the other plugins'.
         equal(shell.state()["highlights"],
-              others + b"\n" + underline(b"echo hi") + b"\n" + grey(b"echo hi", b" there everyone"))
+              others + b"\n" + regions(colours(b"echo hi")) + b"\n" + grey(b"echo hi", b" there everyone"))
         shell.widget("zmodload -u blood_zsh")
         # The glue is still installed, so typing also shows that it stays quiet.
         shell.send(b"!")
@@ -1279,7 +1388,7 @@ def check_edges(shell, buffers, encoding="utf-8"):
             (shell.home / "entry").write_bytes(entry)
             shell.widget("print -rs -- \"$mapfile[$ZDOTDIR/entry]\"")
             shell.load_buffer(buffer)
-            shell.check_shown(buffer, want, encoding=encoding)
+            shell.check_shown(buffer, want, encoding=encoding, found="any")
             shell.load_buffer(b"")
             shell.check_shown(b"")
 
@@ -1288,13 +1397,13 @@ def test_edge_inputs():
     with Shell() as shell:
         check_edges(shell, EDGE_BUFFERS)
         shell.send(b"\x15echo \x16\x00")  # ^V^@ types a NUL
-        shell.check_shown(b"echo \x00")
+        shell.check_shown(b"echo \x00", found=[(0, 4, "fg=green")])
         # In a UTF-8 locale zsh drops or replaces malformed input, so ask it what it kept.
         for keys in (b"ab\xffcd", b"\xe2\x82 x"):
             shell.load_buffer(keys)
-            shell.check_shown(shell.state()["buffer"])
+            shell.check_shown(shell.state()["buffer"], found="any")
             shell.send(b"\x15" + keys)
-            shell.check_shown(shell.state()["buffer"])
+            shell.check_shown(shell.state()["buffer"], found="any")
         # A huge suggestion, shown and then accepted.
         huge = b"y" * 300000
         (shell.home / "entry").write_bytes(b"huge " + huge)
@@ -1302,7 +1411,7 @@ def test_edge_inputs():
         shell.send(b"\x15huge")
         shell.check_shown(b"huge", b" " + huge)
         shell.send(b"\x05")
-        shell.check_shown(b"huge " + huge, b"")
+        shell.check_shown(b"huge " + huge, b"", found=[])  # the first word is far above the screen
         shell.exit()
 
 
@@ -1313,7 +1422,7 @@ def test_non_utf8_buffers():
                             bytes(range(256)), b"\x00\xff" * (1 << 15)), encoding="latin-1")
         shell.widget("print -rs -- $'ec\\xffho \\xfe'")
         shell.send(b"\x15ec\xffh")
-        shell.check_shown(b"ec\xffh", b"o \xfe", encoding="latin-1")
+        shell.check_shown(b"ec\xffh", b"o \xfe", encoding="latin-1", found=[(0, 4, "fg=red,bold")])
         shell.exit()
 
 
@@ -1324,20 +1433,394 @@ def test_never_executes_or_records_the_buffer():
         before = shell.state()["past"]
         for size in range(1, len(attack) + 1):
             shell.send(attack[size - 1:size])
-        shell.check_shown(attack, b" # old")
+        inner = (("`", "fg=magenta"), ("touch", "fg=green"), (" pwned", None), ("`", "fg=magenta"), (" ", None),
+                 ("<(", "fg=magenta"), ("touch", "fg=green"), (" pwned", None), (")", "fg=magenta"))
+        found = look(("$(touch pwned)", "fg=red,bold"), (" ", None), *inner,
+                     (" ${pwned::=1} $((pwned=1)); ", None), ("touch", "fg=green"))
+        shell.check_shown(attack, b" # old", found=found)
         shell.send(b"\x15$(touch")  # now the attack is in the suggestion
-        shell.check_shown(b"$(touch", attack[7:] + b" # old")
+        shell.check_shown(b"$(touch", attack[7:] + b" # old", found=[(0, 7, "fg=red,bold")])
         shell.send(b"\x1bf")
-        shell.check_shown(b"$(touch ", attack[8:] + b" # old")
+        shell.check_shown(b"$(touch ", attack[8:] + b" # old", found=[(0, 8, "fg=red,bold")])
         shell.send(b"\x05")
-        shell.check_shown(attack + b" # old", b"")
+        shell.check_shown(attack + b" # old", b"", found=found)
         equal(shell.state()["past"], before)
         shell.interrupt()  # abandons the line
         equal(shell.state()["past"], before)
         shell.run("print -rn -- ${+pwned} > $ZDOTDIR/is-set")
         equal(shell.file("is-set"), b"0")
-        assert not (shell.home / "pwned").exists()
+        equal(list(shell.work.iterdir()), [])
         equal(shell.file("history").decode(), history)
+
+
+GREEN, RED, YELLOW, BLUE, MAGENTA = "fg=green", "fg=red,bold", "fg=yellow", "fg=blue", "fg=magenta"
+PATHS = "mkdir sub; : > sub/file; : > 'a b'; run-me() {}; alias ll='ls -l' bad=nope"
+
+
+def test_highlights_what_is_typed():
+    lines = (
+        # commands and builtins
+        look(("ls", GREEN), (" -l x", None)), look(("echo", GREEN), (" x", None)), look(("run-me", GREEN), (" x", None)),
+        look(("/bin/ls", GREEN), (" x", None)), look(("ls", GREEN), (" | ", None), ("echo", GREEN), (" && ", None), ("cd", GREEN)),
+        look(("if", YELLOW), (" ", None), ("ls", GREEN), ("; ", None), ("then", YELLOW), (" ", None), ("nope", RED)),
+        look(("sudo", "fg=green,underline"), (" -u root ", None), ("ls", GREEN)),
+        # unknown commands, and an alias of one
+        look(("nope", RED), (" x", None)), look(("ls", GREEN), ("; ", None), ("nope", RED)), look(("bad", RED), (" x", None)),
+        look(("ll", GREEN), (" x", None)),
+        # strings
+        look(("echo", GREEN), (" ", None), ("'c d'", YELLOW), (" ", None), ('"c d"', YELLOW), (" ", None), ("$'c d'", YELLOW)),
+        look(("echo", GREEN), (" ", None), ("'a", YELLOW)), look(("echo", GREEN), (" ", None), ('"a', YELLOW)),
+        look(("echo", GREEN), (" ", None), ('"a $HOME"', YELLOW, (3, 8, "fg=cyan"))),
+        # paths, and the beginning of one
+        look(("ls", GREEN), (" ", None), ("sub", "underline"), (" x ", None), ("sub/file", "underline")),
+        look(("ls", GREEN), (" ", None), ("a\\ b", "underline"), (" ", None), ("'a b'", "underline", (0, 5, YELLOW))),
+        look(("ls", GREEN), (" ", None), ("sub/f", "underline")), look(("ls", GREEN), (" sub/f x", None)),
+        look(("ls", GREEN), (" sub/x", None)), look(("ls", GREEN), (" ", None), ("~", "underline"), (" x", None)),
+        # the rest
+        look(("ls", GREEN), (" ", None), ("*", BLUE), (".c", None)), look(("a=b ", None), ("ls", GREEN), (" x ", None), (">", YELLOW), (" y", None)),
+        look(("echo", GREEN), (" ", None), ("$(", MAGENTA), ("nope", RED), (")", MAGENTA)),
+        look(("echo", GREEN), (" ", None), ("!!", BLUE), (" é ", None), ("'é'", YELLOW), (" ", None), ("sub", "underline")),
+    )
+    texts = (
+        "ls -l x", "echo x", "run-me x", "/bin/ls x", "ls | echo && cd", "if ls; then nope", "sudo -u root ls",
+        "nope x", "ls; nope", "bad x", "ll x", "echo 'c d' \"c d\" $'c d'", "echo 'a", 'echo "a', 'echo "a $HOME"',
+        "ls sub x sub/file", "ls a\\ b 'a b'", "ls sub/f", "ls sub/f x", "ls sub/x", "ls ~ x",
+        "ls *.c", "a=b ls x > y", "echo $(nope)", "echo !! é 'é' sub",
+    )
+    with Shell(before=PATHS, history="") as shell:
+        for text, found in zip(texts, lines, strict=True):
+            for key in text:  # each one gets its own redraw
+                shell.send(key.encode())
+            shell.check_shown(text.encode(), b"", found=found)
+            shell.send(b"\x15")
+        # What the user sees.
+        shell.send(b"nope 'a' sub; ls")
+        raw = shell.screen_after(b"\x0c", b"READY> nope 'a' sub; ls")
+        for colour, text in ((b"31", b"nope"), (b"33", b"'a'"), (b"4", b"sub"), (b"32", b"ls")):
+            assert re.search(rb"\x1b\[" + colour + rb"m(\x1b\[1m)?" + text + rb"\x1b\[", raw), (text, raw)
+
+
+def test_highlights_follow_the_shell():
+    # Nothing that the shell once said may stay when it changes.
+    with Shell(history="") as shell:
+        for change, line, found in (
+                (":", "later x", [(0, 5, RED)]), ("later() {}", "later x", [(0, 5, GREEN)]),
+                ("unfunction later; alias later=nope", "later x", [(0, 5, RED)]),
+                ("alias later=ls", "later x", [(0, 5, GREEN)]), ("unalias later", "later x", [(0, 5, RED)]),
+                ("mkdir bin; print > bin/later; chmod +x bin/later; path+=($PWD/bin)", "later x", [(0, 5, GREEN)]),
+                ("path[-1]=()", "later x", [(0, 5, RED)]), ("alias -g later=x", "ls later x", [(0, 2, GREEN), (3, 8, "fg=cyan")]),
+                (":", "ls # x", [(0, 2, GREEN)]), ("setopt interactive_comments", "ls # x", [(0, 2, GREEN), (3, 6, "fg=black,bold")]),
+                ("ZSH_HIGHLIGHT_STYLES[command]=fg=214 ZSH_HIGHLIGHT_STYLES[path]=none", "ls bin x", [(0, 2, "fg=214")]),
+                ("ZSH_HIGHLIGHT_STYLES[path]=bold", "ls bin x", [(0, 2, "fg=214"), (3, 6, "bold")]),
+                ("ZSH_HIGHLIGHT_MAXLENGTH=7", "ls bin x", []), ("ZSH_HIGHLIGHT_MAXLENGTH=8", "ls x", [(0, 2, "fg=214")])):
+            shell.run(change)
+            shell.send(line.encode())
+            shell.check_shown(line.encode(), b"", found=found)
+            shell.send(b"\x15")
+
+
+def test_highlights_continued_and_finished_lines():
+    with Shell(before=PATHS, history="") as shell:
+        shell.screen_after("echo 'à\n".encode(), b"quote> ")  # zsh stores the second byte of `à` as two
+        shell.send(b"b' sub nope")  # still in the quotes that began on the line before
+        shell.check_shown(b"b' sub nope", b"", found=[(0, 2, YELLOW), (3, 6, "underline")])
+        shell.interrupt()
+        # What could become a path means nothing any more once the line is done, so zsh draws it again.
+        shell.send(b"echo su")
+        shell.check_shown(b"echo su", b"", found=[(0, 4, GREEN), (5, 7, "underline")])
+        starts = shell.output.count(ZLE_STARTED)
+        raw = shell.screen_after(b"\n", b"\nsu\r\n")
+        assert re.search(rb"\x08\x08\x1b\[24ms(\x1b\[24m)?u\r", raw), raw
+        shell.wait_for_zle(starts)
+        # These keys come together, so the line gets its colours only at the end, when the next key is waiting.
+        raw = shell.screen_after(b"echo su\n:", b"\nsu\r\n")
+        assert b"\x1b[32me" in raw, raw
+
+
+def drawn(shell, keys, text):
+    """The look of each character of `text` once it is on the screen, which ^L among the `keys` has cleared."""
+    off = {"0": "1 4 7 31 32 33 34 41", "24": "4", "27": "7", "39": "31 32 33 34", "49": "41"}
+    start = len(shell.output)
+    shell.send(keys.encode())
+
+    def looks():
+        _, cleared, screen = shell.output[start:].rpartition(b"\x1b[2J")
+        line, found, now = "", [], set()
+        for code, char in re.findall(r"\x1b\[(?:(\d+)m|\d*[A-Z])|([^\x00-\x1f])", screen.decode(errors="ignore")):
+            if char:
+                line += char
+                found.append(now)
+            elif code:
+                now = now - set(off[code].split()) if code in off else now | {code}
+        at = line.rfind(text)
+        return cleared and at >= 0 and found[at:at + len(text)]
+    return shell.wait(looks, text)
+
+
+# ^X l: what ZLE has drawn. ^X d can draw it again first.
+LOOK = "look() { print -rl -- \"$BUFFER\" $region_highlight > $ZDOTDIR/look }; zle -N look; bindkey '^Xl' look"
+
+
+def test_no_colours_while_a_key_waits():
+    # ^X waits for another key, and without one ZLE does not redraw the line again. ZLE would stretch the
+    # last of the old colours over what is typed.
+    other = "'0 1 bold memo=other'"  # this one is not the module's to remove
+    with Shell(before=LOOK, history="nope 'a' b\n") as shell:
+        for typed, keys, line in (("ls /tmp x", b"\x1b[A" * 3 + b"\x18", "nope 'a' b"),
+                                  ("ls /tmp", b" y\x18", "ls /tmp y"), ("", b"ls 'x' s\x18", "ls 'x' s")):
+            shell.send(typed.encode())
+            shell.state()
+            shell.widget(f"region_highlight=( ${{region_highlight:#*=other}} {typed and other} )")
+            shell.settle(keys)
+            shell.send(b"l")
+            shell.wait(lambda: (shell.home / "look").exists(), "the regions")
+            shell.state()
+            equal(shell.file("look").decode().split(), (line + " " + (typed and other.strip("'"))).split())
+            (shell.home / "look").unlink()
+            shell.send(b"\x15")
+
+
+def test_highlights_only_what_can_be_seen():
+    # ZLE compares each character that it draws with each region: a key took 55 ms in 1,000 such lines.
+    row = "ls 'é' nope\n"
+    with Shell(history="") as shell:
+        shell.load_buffer((row * 300).encode())
+        for at in (300, 100, 0):  # the rows above the cursor
+            shell.widget(f"CURSOR={at * len(row)}")
+            seen = {int(entry.split()[0]) // len(row) for entry in shell.state()["highlights"].splitlines()}
+            equal(seen, set(range(max(at - 100, 0), min(at + 101, 300))))
+
+
+def test_prefixes_that_no_file_has():
+    with Shell(before="mkdir d; print > d/.run; chmod +x d/.run", history="") as shell:
+        for line, change, more, found in (
+                ("ls zz", ":", "z", [(0, 2, GREEN)]),
+                ("ls zz", ": > zzz-file", "z", [(0, 2, GREEN), (3, 6, "underline")]),
+                ("./d/", ":", ".r", [(0, 6, "underline")]),        # `*` does not match .run, but `.r*` does
+                ("ls zzzz", "cd d; : > zzzzz", "z", [(0, 2, GREEN), (3, 8, "underline")]),
+                ("./no", ": > note", "", [(0, 4, RED)]), ("ls ./no", ":", "", [(0, 2, GREEN), (3, 7, "underline")]),
+                ("..", ":", "/d/.r", [(0, 7, "underline")]),       # no file starts with `..` but that itself
+                ("ls ./q", "touch -r . ../old; : > qqq; touch -r ../old .", "q", [(0, 2, GREEN), (3, 7, "underline")])):
+            shell.send(line.encode())
+            shell.state()
+            shell.widget(change)
+            shell.send(more.encode())
+            shell.check_shown((line + more).encode(), b"", found=found)
+            shell.send(b"\x15")
+
+
+def test_searching_for_files_stays_in_the_directory():
+    # For a path this long, zsh changes to its directory. The shell must not run the next command there.
+    deep = "d=${(l:225::a:)}; repeat 4; do mkdir $d; cd $d; done; : > $d; cd ../../../.."
+    with Shell(before=deep, history="") as shell:
+        shell.send(b"ls " + (b"a" * 225 + b"/") * 4 + b"a")
+        shell.check_shown(b"ls " + (b"a" * 225 + b"/") * 4 + b"a", b"", found=[(0, 2, GREEN), (3, 908, "underline")])
+        shell.widget("/bin/pwd -P > $ZDOTDIR/pwd")
+        equal(shell.file("pwd").decode().strip(), str(shell.work.resolve()))
+
+
+def test_other_hooks_see_the_line_as_it_is_drawn():
+    # zsh-autocomplete saves the display in this hook and brings it back later. Others change the line.
+    hook = ("hook() { [[ $BUFFER != ls ]] || (( seen++ )) || saved=( $region_highlight ); "  # at the first redraw
+            "[[ $BUFFER != lss ]] || BUFFER=ls CURSOR=2 }; zle -N zle-line-pre-redraw hook")
+    with Shell(before=f"{hook}; {LOOK}", history="ls here\n") as shell:
+        shell.send(b"ls")  # red until the last key
+        shell.state()
+        shell.widget("print -rl -- $saved > $ZDOTDIR/saved")
+        equal(shell.file("saved").strip(), regions([(0, 2, GREEN)]) + b"\n" + grey(b"ls", b" here"))
+        shell.settle(b"\x15x")
+        shell.settle(b"\x7flss")
+        shell.send(b"\x18l")
+        shell.wait(lambda: (shell.home / "look").exists(), "the regions")
+        shell.state()
+        equal(shell.file("look").strip(), b"ls\n" + regions([(0, 2, GREEN)]) + b"\n" + grey(b"ls", b" here"))
+
+
+def test_other_plugins_can_ask_for_highlights():
+    # zsh-history-substring-search does it like this, and draws the line before ZLE's hooks run.
+    plugin = "other() { BUFFER=\"nope 'x'\"; _zsh_highlight; print -rl -- $region_highlight > $ZDOTDIR/drawn }; zle -N other; bindkey '^Xo' other"
+    with Shell(before=f"_zsh_highlight() {{ local x; : stand-in }}; alias local='local -x'; {plugin}", history="") as shell:
+        shell.send(b"ls")
+        shell.state()
+        shell.screen_after(b"\x18o", b"nope 'x'")
+        equal(shell.file("drawn").rstrip(), regions([(0, 4, RED), (5, 8, YELLOW)]))
+        shell.send(b"\x15")
+        for before, after in ((":", b"local x\n\t: stand-in"), ("unfunction _zsh_highlight", b""), ("unfunction _zsh_highlight other", b"none")):
+            shell.run(f"blood-zsh-unload; {before}; {SOURCE}; blood-zsh-unload; "
+                      "print -r -- ${${functions[_zsh_highlight]-none}##[[:space:]]#} > $ZDOTDIR/left")
+            equal(shell.file("left").strip(), after)
+            shell.run(SOURCE)
+
+
+def test_loads_whatever_the_user_has_set():
+    # The global alias is from the README of bat. It must not end up in the functions of the glue.
+    aliases = "alias -g -- -h='-h 2>&1 | head -3'; alias zle=false local=false emulate=false unfunction=false"
+    for setup in (aliases, "setopt csh_junkie_quotes sh_glob ignore_braces", "disable -p '*' '('", "setopt glob_subst no_match",
+                  "setopt force_float all_export"):
+        with Shell(before="zsh_directory_name() { : > $ZDOTDIR/ran }; " + setup, history="echo hi there\n") as shell:
+            shell.send(b"echo hi")
+            shell.check_shown(b"echo hi", b" there", found=[(0, 4, GREEN)])
+            raw = plain(shell.screen_after(b"\n", b"\nhi\r\n"))
+            equal(raw.count(b"\n"), 2)
+            shell.send(b"nope")
+            shell.check_shown(b"nope", b"", found=[(0, 4, RED)])
+            shell.send(b"\x15")
+            shell.run("env | grep -c _blood > $ZDOTDIR/exported")
+            equal(shell.file("exported").strip(), b"0")
+            shell.send(b"~[x]/y")
+            shell.check_shown(b"~[x]/y", b"", found=[(0, 6, RED)])
+            assert not (shell.home / "ran").exists()
+
+
+def test_other_locales():
+    for locale, encoding in (("zh_CN.GB18030", "gb18030"), ("ja_JP.eucJP", "euc_jp"), ("en_US.ISO8859-1", "latin-1")):
+        with Shell(before=PATHS, locale=locale, history="") as shell:
+            text = "é" if encoding == "latin-1" else "中文"
+            line = f"echo '{text}' sub"
+            shell.send(line.encode(encoding))
+            end = 7 + len(text)
+            shell.check_shown(line.encode(encoding), b"", encoding=encoding,
+                              found=[(0, 4, GREEN), (5, end, YELLOW), (end + 1, end + 4, "underline")])
+
+
+def test_lines_that_hurt_zsh():
+    # Each of these made the shell hang or crash, and the first four still crash the original.
+    doubling = "for i in {1..40}; do alias a$i=\"a$((i + 1)); a$((i + 1))\"; done; alias ls='ls -G'"
+    with Shell(before=doubling, history="") as shell:
+        for line in (b'"' + b"a" * 16349 + b"<", b"echo `" + b"a" * 8200 + b"\\", b'echo "' + b"x" * 9000 + b' $(ls)"',
+                     b"ls " + b"/" * 17000 + b"x", b"echo " + b"(1) $((" * 40 + b"x" + b"(1) ) )" * 40, b"a1",
+                     b"$x " + b"[--(#e) ]]$((" * 26 + b"x" + b"(#e) ) )" * 26):
+            started = time.monotonic()
+            shell.load_buffer(line)
+            shell.check_shown(line, b"", found="any")
+            assert time.monotonic() - started < 5, line[:40]  # most take some milliseconds, the last two 0.2 s
+            shell.send(b"\x15")
+        # Some take seconds, but ^C stops them: here a round with questions about many beginnings of commands,
+        # and then a search in many files for many words.
+        shell.load_buffer(b")$( " * 4000 + b"foo~()")
+        started = time.monotonic()
+        shell.interrupt()
+        assert time.monotonic() - started < 1
+        shell.run("mkdir many; cd many; : > file-{1..4000}; words=( word-{1..15000} )")
+        shell.send(b"$words")
+        shell.interrupt()
+        shell.send(b"echo ok")
+        shell.check_shown(b"echo ok", b"", found=[(0, 4, GREEN)])
+
+
+def test_a_parameter_of_many_words():
+    with Shell(before="words=( {1..1500} )", history="") as shell:
+        shell.send(b"echo; $words")
+        shell.check_shown(b"echo; $words", b"", found=[(0, 4, GREEN), (6, 12, RED)])
+
+
+def test_what_zle_highlights_stays_visible():
+    # A shell without this module says what that is. Here the text has colours as well: green and yellow.
+    one, rows = "echo 'é é'", "echo 'é\x16\nüü ü\x16\nö ö\x16\nä'"
+    marks = [(line + keys + "\x0c", line.replace("\x16\n", "")) for line, keys in (
+        (one, "\0\x02\x02\x02"), (one, "\x01\0\x06\x06\x06"),               # regions on both sides of the cursor
+        (one, "\x18\x1bhvhh"), (one, "\x18\x1bv0"),                         # visual mode
+        (rows, "\x18\x1bkV"), (rows, "\x18\x1bkVk"), (rows, "\x18\x1bkkVj"))]  # visual line mode
+    marks += (("\x0c\x1b[200~" + one + "\x1b[201~", one), (one + "\x17\x17\x0c\x19", one),  # pasted and yanked
+              ("\x12é o\x0c", "echo 'é one' two"), ("ls é\t\x0c", "ls é-dir/"))  # a search and a completion
+    before = "bindkey '^@' set-mark-command '^X^[' vi-cmd-mode; mkdir é-dir; typeset -A ZSH_HIGHLIGHT_STYLES=(path fg=yellow)"
+    history = "echo 'é one' two\n"
+    with Shell(before, load=False, history=history) as bare, Shell(before, history=history) as shell:
+        for each in bare, shell:
+            each.screen_after("true à &&\n".encode(), b"cmdand> ")
+        for setting in ("", "region:bold paste:underline isearch:standout suffix:standout", "none", "region:bold none",
+                        "none region:underline paste:none", "region:bold region:underline isearch:fg=blue suffix:bg=red"):
+            for keys, text in marks:
+                looks = []
+                for each in bare, shell:
+                    each.widget(f"zle_highlight=({setting}) HISTNO=$HISTCMD BUFFER= REGION_ACTIVE=0; zle -K main")
+                    looks.append(drawn(each, keys, text))
+                assert "32" in looks[1][0], (setting, keys, looks[1])
+                equal((setting, keys, [seen - {"32", "33"} for seen in looks[1]]), (setting, keys, looks[0]))
+
+
+def test_highlighting_runs_nothing():
+    traps = ("; ".join(f"{name}() {{ : > $ZDOTDIR/work/{name} }}" for name in
+             ("touch", "zsh_directory_name", "command_not_found_handler", "gone", "TRAPZERR", "TRAPDEBUG_")) +
+             "; danger='$(touch x)'; index='x[$(touch x)]'; autoload -Uz never-loaded; alias run='touch x;'")
+    lines = (
+        "$(touch x) `touch x` =(touch x) >(touch x) <(touch x)", "echo ${(e)danger} ${x:-$(touch x)} ${x[$(touch x)]}",
+        "$danger $index ~[touch] ~[x]/y", "echo $((x[$(touch x)])) $[$(touch x)] ${${(P)danger}}", "ls *(e:'touch x':) *(+touch) (#q*(e.touch x.))",
+        "echo \"$(touch x) `touch x` ${x:=1}\" $'$(touch x)'", "never-loaded; run; gone $aliases[run] ${parameters}", "x=$(touch x) y=(`touch x`) z[$(touch x)]=1",
+        "cat <<$(touch x)", "[[ -n $(touch x) && a == $(touch x)* ]]", "=touch =(touch) ~touch ~+$(touch x)", "((x=1, y=$(touch x)))",
+        "ls > $(touch x) 2>&$(touch x)", "f() { touch x }; for i in $(touch x); do touch; done", "!touch !{touch} !!:s/a/$(touch x)/",
+    )
+    with Shell(before=traps, history="") as shell:
+        before = shell.state()["past"]
+        shell.widget("{ setopt; typeset + | grep -v _blood; print $errflag $? } > $ZDOTDIR/before")
+        for line in lines:
+            for key in line:
+                shell.send(b"\x16!" if key == "!" else key.encode())
+            shell.check_shown(line.encode(), b"", found="any")
+            shell.widget("blood_highlight; print -rn -- $? > $ZDOTDIR/status")
+            equal(shell.file("status"), b"0")
+            shell.send(b"\x15")
+        shell.widget("{ setopt; typeset + | grep -v _blood; print $errflag $? } > $ZDOTDIR/after")
+        equal(shell.file("after"), shell.file("before"))
+        equal(shell.state()["past"], before)
+        equal(list(shell.work.iterdir()), [])
+
+
+def test_expensive_lines_stay_fast():
+    # The first ones overflow the stack of zsh's own lexer, or keep it busy for minutes. They get no colours.
+    lines = ["$[" * 75000, '"${' * 100000, "$(" * 50000, "((" * 20000, "(" * 20000 + "]x" * 10000, "$((" * 5000, "echo " + '"$(ls ' * 3000,
+             "echo " + "$(ls " * 2000 + ")" * 2000,
+             "`" * 20001, "echo " + "<(ls " * 3000, "[[ " * 20000, "{ " * 20000, "if " * 20000, "echo " + "${" * 20000,
+             "echo " + "\\" * 60001, "; ".join(f"c{number}" for number in range(10000)), "echo " + "{a,b" * 20000,
+             "echo " + "$(ls x) " * 10000, "cat <<x\n" * 5000, "echo " + "*" * 60000, "echo " + "[[:a" * 20000, "$[" * 20000]
+    with Shell(history="") as shell:
+        for line in lines:
+            shell.load_buffer(line.encode())
+            started = time.monotonic()
+            shell.check_shown(line.encode(), b"", found="any")
+            assert time.monotonic() - started < 5, line[:20]
+        shell.send(b"\x15echo hi")
+        shell.check_shown(b"echo hi", b"")
+        shell.exit()
+
+
+def test_highlights_long_and_deep_lines():
+    call = ("ls", GREEN), (" ", None), ("$(", MAGENTA)
+    lines = (
+        (("echo", GREEN), (" $((1 + 2))" * 500, None)),
+        (*call, ("ls", GREEN), (")", MAGENTA), (" " + "x" * 30000, None)),
+        (*call * 20, ("ls", GREEN), *((")", MAGENTA),) * 20),
+    )
+    with Shell(before="alias l='ls -l -a -F -h -I a -I b -I c'", history="") as shell:
+        shell.load_buffer(b"l x\n" * 3000)
+        assert len(shell.state()["highlights"].splitlines()) == 101  # those of the first rows
+        for parts in lines:
+            line = "".join(text for text, _ in parts).encode()
+            shell.load_buffer(line)
+            shell.check_shown(line, b"", found=look(*parts))
+
+
+def test_highlights_waiting_keys_together():
+    # Highlighting a long line takes time, and nobody sees the redraws before the last one.
+    with Shell(before="blood_highlight() { (( ++calls )); builtin blood_highlight }", history="") as shell:
+        for typed, pushed in (b"x" * 50, b""), (b"", b"x" * 50):  # `zle -U` pushes keys
+            shell.widget(f"calls=0; zle -U '{pushed.decode()}'")
+            shell.send(typed)
+            shell.check_shown(b"x" * 50, b"", found=[(0, 50, RED)])
+            shell.widget("print -rn -- $calls > $ZDOTDIR/calls; BUFFER=")
+            assert int(shell.file("calls")) < 10, shell.file("calls")
+
+
+def test_highlighting_gives_back_what_it_borrows():
+    # While zsh reads the line for the highlighter, it prints no errors and is not in the user's emulation.
+    with Shell(history="") as shell:
+        shell.run("emulate sh")
+        shell.run("emulate > $ZDOTDIR/emulation")
+        equal(shell.file("emulation"), b"sh\n")
+        shell.screen_after(b": ${none?of these}\n", b"zsh: none: of these")
+        shell.run("emulate zsh; disable -p '*'")
+        shell.run("disable -p > $ZDOTDIR/patterns")
+        equal(shell.file("patterns"), b"'*'\n")
 
 
 def test_statuses_and_untouched_namesakes():
@@ -1360,10 +1843,10 @@ def test_statuses_and_untouched_namesakes():
         shell.widget("zle in-completion")
         equal(shell.file("completion")[:3], b"2 2")
         shell.widget("region_highlight=(); unset BUFFER; " + probe + "no-buffer")
-        equal(shell.file("no-buffer"), b"0 0")
+        equal(shell.file("no-buffer"), b"3 0")  # no entry to suggest
         shell.send(b"echo hi")  # unsetting BUFFER emptied the line
         shell.widget("region_highlight=(); " + probe + "widget")
-        equal(shell.file("widget"), b"0 0  there everyone " + underline(b"echo hi"))
+        equal(shell.file("widget"), b"0 0  there everyone " + regions(colours(b"echo hi")))
         shell.check_shown(b"echo hi")
 
 
@@ -1372,7 +1855,7 @@ def test_blood_failures_clear_the_display():
     before = USE_FAULTY_BLOOD + "; others=0; other-hook() { (( others++ )); return 0 }"
     with Shell(before=before) as shell:
         shell.run("autoload -Uz add-zle-hook-widget; add-zle-hook-widget line-pre-redraw other-hook")
-        for fault in (b"trap here", b"refuse here", b"long here", b"enter"):
+        for fault in (b"trap here", b"refuse here", b"long here", b"more here", b"asks here", b"cuts here", b"enter"):
             shell.run("unset BLOOD_FAULT")
             shell.load_buffer(b"fine")
             shell.widget("region_highlight+=('0 1 bold')")

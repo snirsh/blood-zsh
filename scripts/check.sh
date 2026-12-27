@@ -14,13 +14,16 @@ info "shellcheck scripts"
 shellcheck scripts/*.sh
 
 info "zsh and Python syntax"
-"$ZSH_BIN" -n zsh/blood-zsh.zsh
+for f in zsh/*.zsh bench/shell.zsh tests/conformance/*.zsh tests/conformance/impl/*.zsh; do
+  "$ZSH_BIN" -n "$f"
+done
 # A parameter in a [[ ]] pattern can break that line for good; the top of the glue says why.
-if grep -nE '^ *([^# ].*)?\[\[.* (=|==|!=) [^]&|]*\$' zsh/blood-zsh.zsh; then
-    echo "zsh/blood-zsh.zsh: compare with _blood-zsh-same instead" >&2
+if grep -nE '^ *([^# ].*)?\[\[.* (=|==|!=) [^]&|]*\$' zsh/*.zsh; then
+    echo "zsh/: compare with _blood-zsh-same instead" >&2
     exit 1
 fi
-python3 -c 'import ast, sys; ast.parse(open(sys.argv[1]).read())' tests/pty/zle_test.py
+python3 -c 'import ast, sys
+for name in sys.argv[1:]: ast.parse(open(name).read(), name)' tests/pty/*.py tests/conformance/*.py bench/*.py
 
 info "Blood"
 blood check

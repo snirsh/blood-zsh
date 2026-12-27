@@ -1,0 +1,77 @@
+namespace blood_zsh.core
+
+/// A command that runs the command after it, and the letters of its options.
+priv struct Precommand {
+    name: str
+    /// Options that take an argument.
+    with_argument: str = ""
+    without_argument: str = ""
+    /// Options after which no command comes.
+    alone: str = ""
+}
+
+const PRECOMMANDS: [Precommand; 27] = [
+    // These five are part of zsh.
+    Precommand { name: "-" },
+    Precommand { name: "builtin" },
+    Precommand { name: "command", without_argument: "pvV" },
+    Precommand { name: "exec", with_argument: "a", without_argument: "cl" },
+    Precommand { name: "noglob" },
+    // The others are commands of their own.
+    Precommand { name: "doas", with_argument: "aCu", without_argument: "Lns" },
+    Precommand { name: "nice", with_argument: "n" },
+    Precommand { name: "pkexec" },
+    Precommand { name: "sudo", with_argument: "Cgprtu", without_argument: "AEHPSbilns", alone: "eKkVv" },
+    Precommand { name: "stdbuf", with_argument: "ioe" },
+    Precommand { name: "eatmydata" },
+    Precommand { name: "catchsegv" },
+    Precommand { name: "nohup" },
+    Precommand { name: "setsid", without_argument: "wc" },
+    Precommand { name: "env", with_argument: "u", without_argument: "i" },
+    Precommand { name: "ionice", with_argument: "cn", without_argument: "t", alone: "pPu" },
+    Precommand { name: "strace", with_argument: "IbeaosXPpEuOS", without_argument: "ACdfhikqrtTvVxyDc" },
+    Precommand { name: "proxychains", with_argument: "f", without_argument: "q" },
+    Precommand { name: "torsocks", with_argument: "idq", without_argument: "upaP" },
+    Precommand { name: "torify", with_argument: "idq", without_argument: "upaP" },
+    Precommand { name: "ssh-agent", with_argument: "aEPt", without_argument: "csDd", alone: "k" },
+    Precommand { name: "tabbed", with_argument: "gnprtTuU", without_argument: "cdfhs", alone: "v" },
+    Precommand { name: "chronic", without_argument: "ev" },
+    Precommand { name: "ifne", without_argument: "n" },
+    Precommand { name: "grc", without_argument: "se" },
+    Precommand { name: "cpulimit", with_argument: "elp", without_argument: "ivz" },
+    Precommand { name: "ktrace", with_argument: "fgpt", without_argument: "aBCcdiT" },
+]
+
+/// Changes what may follow if the word is an option of the last precommand.
+pub fn List.read_option(mut list: List, word: [u8]) {
+    if !list.expect.option {
+        if list.expect.option_argument {
+            list.next.option = true
+            list.next.command = true
+        }
+        return
+    }
+    if byte(word, 0) != '-' {
+        list.expect.option = false
+        return
+    }
+    let precommand = PRECOMMANDS[list.precommand]
+    let at: u64 = 1
+    while at < word.len() && has(precommand.without_argument, word[at]) { at += 1 }
+    if at < word.len() && has(precommand.with_argument, word[at]) {
+        list.expect.command = false
+        if at + 1 == word.len() {
+            list.next = Expect { option_argument: true }
+            return
+        }
+    } else {
+        list.expect = Expect { option: true }
+        if at < word.len() && has(precommand.alone, word[at]) {
+            list.next = REST
+            return
+        }
+    }
+    // An unknown option may take an argument in the next word. That then shows as a command.
+    list.next.option = true
+    list.next.command = true
+}
