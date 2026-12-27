@@ -1,4 +1,4 @@
-# What the fuzzer's lines refer to: aliases, functions, parameters, directories. live.py sources it
+# What the fuzzer's lines refer to: aliases, functions, parameters, directories. fuzz.py sources it
 # after live.zsh. In: $CF_WORLD, a prepared directory; $CF_SETUP, the settings of the batch.
 # Everything here would leave the file RAN if it were run, which no highlighter may do.
 builtin cd -q -- $CF_WORLD

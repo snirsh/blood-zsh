@@ -1332,10 +1332,30 @@ def test_loads_before_zle_does():
 
 def test_a_failed_load_leaves_nothing():
     with Shell(load=False) as shell:
-        shutil.copytree(ROOT / "zsh", shell.home / "zsh")  # no build/ next to it
-        shell.run("source $ZDOTDIR/zsh/blood-zsh.zsh; print -r -- $? ${(M)${(k)functions}:#*blood*} "
-                  "${(M)${(k)parameters}:#ZSH_AUTO*} > $ZDOTDIR/failed")
-        equal(shell.file("failed"), b"1\n")
+        shutil.copytree(ROOT / "zsh", shell.home / "clone/zsh")
+        clone = pathlib.Path(os.path.realpath(shell.home / "clone"))
+
+        def error():
+            shell.run("source $ZDOTDIR/clone/zsh/blood-zsh.zsh 2> $ZDOTDIR/error; print -r -- $? "
+                      "${(M)${(k)functions}:#*blood*} ${(M)${(k)parameters}:#ZSH_AUTO*} > $ZDOTDIR/failed")
+            equal(shell.file("failed"), b"1\n")
+            return shell.file("error").decode().splitlines()
+
+        equal(error(), [f"blood-zsh: {clone}/build/blood_zsh.so is missing. Run {clone}/scripts/build.sh"])
+        (clone / "build").mkdir()
+        (clone / "build/blood_zsh.so").write_text("not a module")
+        assert error()[-1].startswith("blood-zsh: cannot load into this zsh "), shell.file("error")
+
+
+def test_loads_while_a_prompt_waits():
+    # As zsh-defer and zinit's turbo mode do.
+    with Shell(load=False) as shell:
+        shell.run("late() { zle -F $1; exec {1}<&-; source $ZDOTDIR/glue.zsh; print -n done > $ZDOTDIR/finished }")
+        (shell.home / "finished").unlink(missing_ok=True)
+        shell.send(b"exec {fd}< <(:); zle -F $fd late\n")
+        shell.wait(lambda: shell.file("finished") == b"done" if (shell.home / "finished").exists() else False, "the glue")
+        shell.type(b"echo hi", b"\x05")
+        shell.check_shown(b"echo hi there everyone", b"")
 
 
 def test_disabled_builtins_stay_quiet():
@@ -1487,8 +1507,9 @@ def test_highlights_what_is_typed():
         "ls sub x sub/file", "ls a\\ b 'a b'", "ls sub/f", "ls sub/f x", "ls sub/x", "ls ~ x",
         "ls *.c", "a=b ls x > y", "echo $(nope)", "echo !! é 'é' sub",
     )
+    equal(len(texts), len(lines))
     with Shell(before=PATHS, history="") as shell:
-        for text, found in zip(texts, lines, strict=True):
+        for text, found in zip(texts, lines):
             for key in text:  # each one gets its own redraw
                 shell.send(key.encode())
             shell.check_shown(text.encode(), b"", found=found)
@@ -1650,6 +1671,27 @@ def test_other_plugins_can_ask_for_highlights():
                       "print -r -- ${${functions[_zsh_highlight]-none}##[[:space:]]#} > $ZDOTDIR/left")
             equal(shell.file("left").strip(), after)
             shell.run(SOURCE)
+
+
+def test_history_widgets_of_other_plugins_draw_no_old_suggestion():
+    # zsh-history-substring-search calls _zsh_highlight, draws the line itself, and then waits for a key.
+    up = ("up() { BUFFER='echo hi there everyone'; _zsh_highlight; print -rl -- \"[$POSTDISPLAY]\" \"${region_highlight[@]}\" > $ZDOTDIR/drawn }; "
+          "zle -N history-substring-search-up up; bindkey '^Xo' history-substring-search-up; ")
+    for options in "", "setopt err_exit", "setopt ksh_arrays", "setopt sh_word_split no_unset":
+        with Shell(before=up + options) as shell:
+            for typed in b"echo hi", b"nothing like it":  # with a suggestion, and without
+                shell.send(b"\x15" + typed)
+                shell.state()
+                shell.send(b"\x18o")
+                equal(shell.state()["buffer"], b"echo hi there everyone")
+                equal(shell.file("drawn"), b"[]\n0 4 fg=green memo=blood-zsh\n")
+    with Shell(before=up) as shell:
+        shell.run("unset ZSH_AUTOSUGGEST_CLEAR_WIDGETS")
+        shell.send(b"echo hi")
+        shell.state()
+        shell.send(b"\x18o")
+        equal(shell.state()["buffer"], b"echo hi there everyone")
+        assert b"bad math" not in shell.output, shell.output[-300:]
 
 
 def test_loads_whatever_the_user_has_set():

@@ -7,6 +7,7 @@ import pathlib
 import pty
 import select
 import shutil
+import shlex
 import signal
 import struct
 import tempfile
@@ -62,7 +63,7 @@ class LiveShell:
         try:
             fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 200, 0, 0))
             self.wait(lambda: ZLE_STARTED in self.output, "the first prompt")
-            self.command(f"source {HERE / 'live.zsh'}")
+            self.command(f"source {shlex.quote(str(HERE / 'live.zsh'))}")
         except BaseException:
             self.close()
             raise

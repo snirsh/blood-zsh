@@ -4,19 +4,20 @@
 
 `blood_zsh.so` is a zsh loadable module. zsh resolves zsh API symbols from the running shell, so the module is linked as a bundle with undefined symbols allowed. Blood cannot emit that bundle directly on macOS, so Blood is built as a static library and linked by clang together with a thin C shim.
 
-## Build path (Blood v0.0.23, macOS arm64)
+## Build path (macOS arm64)
 
-`blood build` rejects macOS `-undefined dynamic_lookup`, so do **not** use `--emit cdylib` directly. `scripts/build.sh` runs:
+`blood build` rejects macOS `-undefined dynamic_lookup`, so do **not** use `--emit cdylib` directly. In short, `scripts/build.sh` runs this (`link_module` in `scripts/lib.sh` has all flags):
 
 ```sh
 blood build blood --emit staticlib --emit-header include/blood_zsh.h --rt-prefix blood_zsh -o build/libblood_zsh.a
-clang -bundle -undefined dynamic_lookup -arch arm64 -DHAVE_CONFIG_H -DMODULE \
+clang -bundle -undefined dynamic_lookup -arch arm64 -DHAVE_CONFIG_H -DMODULE -DBLOOD_ZSH_TARGET_VERSION='"5.9"' \
   -Iinclude -I"$ZSH_HEADERS" -I"$ZSH_HEADERS/Src" \
   shim/zsh_shim.c shim/facts.c build/libblood_zsh.a -o build/blood_zsh.so
 ```
 
 - `--rt-prefix blood_zsh` renames runtime symbols (`blood_zsh_thread_enter`, `blood_zsh_thread_leave`, `blood_zsh_last_trap_code`, ...) so they cannot collide with another Blood library loaded into the same process. Blood adds the `_` itself and refuses a prefix that ends in one.
 - `-undefined dynamic_lookup` accepts any missing symbol, so the build looks up every undefined symbol in the pinned zsh. It also checks that the bundle exports only the six module entry points. A module that fails either check never replaces the previous build.
+- The build insists on exactly the pinned Blood, because the language still changes between releases. If the `blood` in `PATH` is another version, or there is none, `scripts/blood.sh` downloads the pinned one into `.cache/`.
 - `workspace.blood` sits at the repository root because Blood searches for it from the current directory upward.
 
 ## zsh module contract
@@ -99,7 +100,7 @@ It gives every line the same regions as the original does, also where the origin
 - It ignores the entry `none` in `zle_highlight`, and of two entries for the same thing it takes the first. Here it is as in ZLE: `none` turns off the defaults, and the last entry counts.
 - It takes `ZSH_HIGHLIGHT_MAXLENGTH` for arithmetic, which can run code. Here, anything but a plain number is a limit of 0.
 
-`scripts/conformance.sh` checks this in a live ZLE, side by side with the pinned original. `cases` runs the original's own 270 test cases. `fuzz` first compares fixed batches: every style with and without a setting of the user's, every option of every precommand, the settings, and what ZLE highlights itself. Then it makes random shell-like lines, under random options and also typed key by key. The shells can execute nothing but zsh, may write only to their own directory, and everything a line could run leaves a trace.
+`scripts/conformance.sh` checks this in a live ZLE, side by side with the pinned original. `cases` runs the original's own 270 test cases. `fuzz` first compares fixed batches: every style with and without a setting of the user's, every option of every precommand, the settings, and what ZLE highlights itself. Then it makes random shell-like lines, under random options and also typed key by key. In both, the shells may write only to their own directory and have no network. In `fuzz` they can also execute nothing but zsh, and everything a line could run leaves a trace.
 
 ### ZLE glue
 
@@ -109,7 +110,7 @@ It gives every line the same regions as the original does, also where the origin
 - **Wrappers.** Accepting has to extend the buffer before the original widget moves the cursor, so the widgets in the three accept lists are wrapped. So are the widgets that can open a completion menu, because the hook also runs while the menu is open and cannot tell; `send-break`, `push-input` and `push-line-or-edit`, because no hook runs when they abandon the line; and the hooks `zle-line-init`, `zle-line-pre-redraw` and `zle-line-finish`, whether or not they exist. `zsh-autosuggestions` wraps every widget instead. Before every prompt the glue wraps again what other plugins have replaced or wrapped. Of nested wrappers around one hook, only the outermost runs the glue's part.
 - **Colours while a key waits.** Highlighting waits for the last key of a burst, and until then the line has no colours, as in the original. A prefix such as `^X` can wait for its second key for as long as the user likes, and meanwhile ZLE would stretch the last of the old colours over what was typed since.
 - **Order.** The glue redraws before the hook that it wraps, because plugins such as `zsh-autocomplete` save the display there and bring it back later. If that hook changes the line, the glue redraws once more.
-- **`_zsh_highlight`.** Plugins such as `zsh-history-substring-search` call the original's function after they change the line, and then add colours of their own. The glue defines it as its own highlighting, and `blood-zsh-unload` brings back what was there before, or leaves an empty function if another plugin still calls it.
+- **`_zsh_highlight`.** Plugins such as `zsh-history-substring-search` call the original's function after they change the line, and then add colours of their own. The glue defines it as its own highlighting, which also hides the old suggestion if a widget from `ZSH_AUTOSUGGEST_CLEAR_WIDGETS` calls it, and `blood-zsh-unload` brings back what was there before, or leaves an empty function if another plugin still calls it.
 - **Why not `add-zle-hook-widget`.** It makes the hook's present widget the first one that its dispatcher calls. If that widget wraps the dispatcher itself, the two call each other without end, and the glue cannot tell: a plugin may have copied the widget or called its function by name. The dispatcher also stops at the first hook that fails.
 - **What may be accepted.** Only a suggestion that the user could see. While more keys wait, in the terminal or in a `bindkey -s` macro, zsh goes on to the next one at once, so the hook looks nothing up until the last of them: a macro that ends in `^E^M` never runs a suggestion. It must also be made for the current buffer. A trap or a `zle -F` handler can change the line without a redraw hook, which leaves the old suggestion on the screen.
 - **Who may accept.** A wrapper accepts only when ZLE itself runs it for a key, also inside `recursive-edit` and `vared`; the hooks note how deep in the function stack that is. Called from another widget, or as the motion of a vi operator (`MARK` is then -1), it only moves the cursor. Otherwise a user's widget that calls `end-of-line` and `accept-line` would run the suggestion. `autosuggest-accept` and `autosuggest-execute` are explicit requests, so other widgets may call them.
@@ -117,7 +118,7 @@ It gives every line the same regions as the original does, also where the origin
 - **Interrupts.** ^C or a failing trap can end the glue's code between any two commands, so each step leaves a state that the next redraw can work from. zsh 5.9 also has a bug to avoid: if the signal arrives just before it substitutes `$b` in `[[ $a == "$b" ]]`, it caches the text `$b` itself as that condition's pattern, and the condition stays wrong until the shell ends. The glue compares with `_blood-zsh-same` instead, and `scripts/check.sh` rejects such conditions.
 - **Execution.** Only `autosuggest-execute` and the widgets in `ZSH_AUTOSUGGEST_EXECUTE_WIDGETS` run a suggestion; without one they run the line as it is. The list is empty, and the widget unbound, until the user changes that.
 
-## Blood v0.0.23 FFI rules
+## Blood FFI rules
 
 - Declare `ffi: Ffi { symbols: [...] }` in `package.blood`. It must list the package's own `@export` names too.
 - Nullable C arguments must be `Option<std.ffi.CStr>` / `Option<std.ffi.Ptr<T>>`; a raw NULL passed to a non-Option parameter traps on entry. A `[T]` accepts `(NULL, 0)`. No current export takes a nullable argument.
@@ -141,7 +142,7 @@ No pointer crosses the boundary with ambiguous ownership. No Blood panic or abor
 
 ## macOS arm64 zsh ABI
 
-- Target exactly one zsh binary: `/bin/zsh` 5.9 (`zsh-5.9-0-g73d3173`), pinned in `toolchain/versions.env`. Homebrew zsh is not installed on the dev Mac mini.
+- Target exactly one zsh binary: `/bin/zsh` 5.9 (`zsh-5.9-0-g73d3173`), pinned in `toolchain/versions.env`. Homebrew's zsh does not work: it is another version, and it looks for modules with another file name.
 - `/bin/zsh` has `x86_64` and `arm64e` slices but no `arm64` one, and Blood emits only `arm64`. Verified on macOS 27.2: the `arm64e` process loads the `arm64` bundle and calls its builtins. The shim calls zsh's exported functions directly and never through function pointers stored in zsh's structs, which an `arm64e` zsh may sign.
 - zsh module headers are not installed on macOS. `scripts/zsh-headers.sh` fetches the matching source tarball (`ZSH_SOURCE_URL`, checked against `ZSH_SOURCE_SHA256`), generates `config.h` and `Src/zsh.mdh`, and caches them under `.cache/`.
 - That tarball is zsh's official release, not GitHub's tag archive. The archive has no `configure` script and would need autoconf; the `Src/` trees are otherwise identical.
@@ -170,4 +171,4 @@ No pointer crosses the boundary with ambiguous ownership. No Blood panic or abor
 
 ## Compiler workarounds
 
-Any Blood v0.0.23 compiler workaround lives in `compat/` with a minimal repro test, so it can be removed when a newer Blood fixes it.
+Any workaround for a bug of the pinned Blood compiler lives in `compat/` with a minimal repro test, so it can be removed when a newer Blood fixes it.

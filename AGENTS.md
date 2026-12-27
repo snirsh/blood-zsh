@@ -14,10 +14,10 @@ Both upstream plugins hook zsh's line editor (ZLE) in-process on every keystroke
 - `blood/core/`: pure Blood core. Zero zsh, FFI, or filesystem imports. Unit-testable with `blood test` without `zmodload`.
 - `zsh/`: the ZLE glue. `blood-zsh.zsh` is the file to source; it loads `glue.zsh` safe from the user's aliases and options. `glue.zsh`: the redraw hook that calls the module's builtins, the wrappers around accept widgets, and the `autosuggest-*` widgets. Only what needs zsh itself; what to suggest or highlight is decided in `blood/core/`.
 - `include/`: generated `blood_zsh.h` (build output, gitignored).
-- `compat/`: quarantined Blood v0.0.23 compiler workarounds, each with a minimal repro test.
+- `compat/`: quarantined workarounds for bugs of the pinned Blood compiler, each with a minimal repro test.
 - `tests/`: FFI contract, fault injection, PTY integration, security and edge tests, and `conformance/`, which compares the highlighter with the original. Blood unit tests sit next to the code in `blood/`.
-- `bench/`: benchmark harness, fixtures, the published `results.json`, and `charts/`, which draws the README's graphs from it into `docs/assets/`.
-- `scripts/`: `check.sh`, `test.sh`, `conformance.sh`, `bench.sh`, plus `build.sh` (builds `build/blood_zsh.so`), `zsh-headers.sh` (generates and caches zsh's headers) and `original-plugins.sh` (downloads and caches the original plugins). `toolchain/versions.env`: pinned versions.
+- `bench/`: benchmark harness, fixtures, the published `results.json`, and `charts/`, which draws the README's graphs from it into `docs/assets/`, and the picture at its top from a real shell (`demo.py`).
+- `scripts/`: `check.sh`, `test.sh`, `conformance.sh`, `bench.sh`, plus `build.sh` (builds `build/blood_zsh.so`), `blood.sh` (downloads and caches the Blood compiler), `zsh-headers.sh` (generates and caches zsh's headers) and `original-plugins.sh` (downloads and caches the original plugins). `toolchain/versions.env`: pinned versions.
 
 ## Invariants (judgment calls live here; enforceable rules live in scripts/check.sh)
 
@@ -30,7 +30,7 @@ Both upstream plugins hook zsh's line editor (ZLE) in-process on every keystroke
 7. **Edge inputs.** Empty buffer, very large buffer, embedded NUL, and non-UTF-8 bytes must not crash or corrupt the display.
 8. **Hermetic tests.** Integration tests run `zsh -f` with a temporary `ZDOTDIR` and synthetic history. Never read or write `~/.zshrc` or `~/.zsh_history`.
 9. **One pin.** `toolchain/versions.env` is the single source of truth for the Blood version, the target zsh version and the original plugins. Do not hardcode versions elsewhere.
-10. **Workarounds stay quarantined.** Any Blood v0.0.23 compiler workaround goes in `compat/` with a minimal repro test, never inline in core logic.
+10. **Workarounds stay quarantined.** Any workaround for a bug of the pinned Blood compiler goes in `compat/` with a minimal repro test, never inline in core logic.
 
 ## Commands
 
@@ -43,9 +43,9 @@ scripts/bench.sh   # p50/p95/p99 keystroke latency vs pure-zsh plugins on fixed 
 
 ## Commits
 
-- Commit with: `git -c core.hooksPath=/dev/null -c user.name='Snir Sharristh' -c user.email='19727433+snirsh@users.noreply.github.com' commit --no-gpg-sign -m "..."`
+- In the maintainer's own checkout, commit with: `git -c core.hooksPath=/dev/null -c user.name='Snir Sharristh' -c user.email='19727433+snirsh@users.noreply.github.com' commit --no-gpg-sign -m "..."`. Everybody else commits under their own name.
 - No `Co-authored-by` or AI trailers. Verify with `git log --format=%B`.
-- The repository stays private.
+- Only the maintainer changes the repository's visibility or settings.
 
 ## Roadmap
 

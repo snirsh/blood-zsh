@@ -12,19 +12,10 @@ if [ -d "$plugins" ]; then
 fi
 
 info "downloading the original plugins (first run only)" >&2
-mkdir -p "$ROOT/.cache"
-work=$(mktemp -d "$ROOT/.cache/work.XXXXXX")
-trap 'rm -rf "$work"' EXIT INT TERM
-
-# fetch NAME URL SHA256
-fetch() {
-  mkdir -p "$work/plugins/$1"
-  curl -fsSL --retry 3 "$2" -o "$work/$1.tar" || fail "cannot download $2"
-  echo "$3  $work/$1.tar" | shasum -a 256 -c - >/dev/null || fail "checksum mismatch for $2 (toolchain/versions.env)"
-  tar xf "$work/$1.tar" -C "$work/plugins/$1" --strip-components 1
-}
-fetch zsh-autosuggestions "$ZSH_AUTOSUGGESTIONS_URL" "$ZSH_AUTOSUGGESTIONS_SHA256"
-fetch zsh-syntax-highlighting "$ZSH_SYNTAX_HIGHLIGHTING_URL" "$ZSH_SYNTAX_HIGHLIGHTING_SHA256"
-
-mv "$work/plugins" "$plugins"
+make_work_dir
+mkdir "$work/plugins"
+fetch "$ZSH_AUTOSUGGESTIONS_URL" "$ZSH_AUTOSUGGESTIONS_SHA256" "$work/zsh-autosuggestions" --strip-components 1
+fetch "$ZSH_SYNTAX_HIGHLIGHTING_URL" "$ZSH_SYNTAX_HIGHLIGHTING_SHA256" "$work/zsh-syntax-highlighting" --strip-components 1
+mv "$work/zsh-autosuggestions" "$work/zsh-syntax-highlighting" "$work/plugins"
+keep "$work/plugins" "$plugins"
 printf '%s\n' "$plugins"

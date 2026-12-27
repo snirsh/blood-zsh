@@ -15,24 +15,11 @@ permissions:
 jobs:
   macos-arm64:
     runs-on: macos-15
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Read pinned versions
-        run: grep -E '^[A-Z0-9_]+=' toolchain/versions.env >> "$GITHUB_ENV"
-
-      - name: Install Blood (pinned)
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -eu
-          gh release download "v${BLOOD_VERSION}" --repo anomalyco/blood \
-            -p "blood-${BLOOD_VERSION}-${BLOOD_TARGET}.tar.gz" -D "$RUNNER_TEMP/blood"
-          echo "${BLOOD_SHA256_MACOS_ARM64}  $RUNNER_TEMP/blood/blood-${BLOOD_VERSION}-${BLOOD_TARGET}.tar.gz" | shasum -a 256 -c -
-          mkdir -p "$HOME/.local/opt/blood" "$HOME/.local/bin"
-          tar xzf "$RUNNER_TEMP/blood/blood-${BLOOD_VERSION}-${BLOOD_TARGET}.tar.gz" -C "$HOME/.local/opt/blood"
-          ln -sf "$HOME/.local/opt/blood/blood" "$HOME/.local/bin/blood"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install shellcheck
         run: brew list shellcheck >/dev/null 2>&1 || brew install shellcheck

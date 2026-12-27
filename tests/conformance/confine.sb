@@ -8,6 +8,9 @@
        (regex #"^/dev/ttys[0-9]+$") (regex #"^/dev/fd/"))
 (deny signal)
 (allow signal (target self) (target children) (target same-sandbox))
-; No case can read the user's own files. The one exception is the checkout under test.
-(deny file-read-data (subpath (param "REALHOME")))
-(allow file-read-data (subpath (param "CHECKOUT")))
+; It cannot read files in the users' homes, on other volumes or in the temporary directories, except for
+; TMP and the checkout under test, nor ask other programs to open something for it.
+(deny file-read-data (subpath (param "REALHOME")) (subpath "/Volumes") (subpath "/private/tmp") (subpath "/private/var/folders"))
+(allow file-read-data (subpath (param "TMP")) (subpath (param "CHECKOUT")))
+(deny appleevent-send)
+(deny lsopen)

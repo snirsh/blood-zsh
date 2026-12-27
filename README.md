@@ -1,10 +1,13 @@
 # blood-zsh
 
-Port of [`zsh-autosuggestions`](https://github.com/zsh-users/zsh-autosuggestions) and [`zsh-syntax-highlighting`](https://github.com/zsh-users/zsh-syntax-highlighting) to [Blood](https://github.com/anomalyco/blood), shipped as a zsh loadable module.
+Suggestions from your history and colours for your command line, as you type. This is a port of [`zsh-autosuggestions`](https://github.com/zsh-users/zsh-autosuggestions) and [`zsh-syntax-highlighting`](https://github.com/zsh-users/zsh-syntax-highlighting) to [Blood](https://github.com/anomalyco/blood), as one native zsh module.
 
-## Vision
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/demo-dark.svg">
+  <img src="docs/assets/demo-light.svg" width="600" alt="Four command lines. Commands are green, strings and keywords yellow, existing files underlined. The unknown command gti is red. After git com, the rest of an earlier git commit command follows in grey.">
+</picture>
 
-Fish-style autosuggestions and live syntax highlighting for zsh, computed in Blood and called in-process from ZLE on every keystroke, with no forks and little shell code. The goal is behaviour parity with the pure-zsh plugins at lower per-keystroke latency.
+The two originals are written in zsh and run as shell code on every key. Here the work is done by compiled code inside of the shell's own process, which makes it faster. The colours and keys are the same, and most settings work unchanged.
 
 ## Speed
 
@@ -40,7 +43,7 @@ Fish-style autosuggestions and live syntax highlighting for zsh, computed in Blo
 | a new prompt, vs both originals | 0.77 / 0.84 ms | 5.7 / 5.9 ms | 7.3× faster |
 | a new prompt, vs zsh-syntax-highlighting | 0.77 / 0.84 ms | 0.55 / 0.58 ms | 1.4× slower |
 
-Apple M5 Pro, macOS 27.2.1, zsh 5.9. 4,722 keys, 40 commands typed key by key.
+Apple M5 Pro, macOS 27.2.1, zsh 5.9. 10,000 history entries. 4,722 keys, 40 commands typed key by key.
 
 </details>
 <!-- /bench -->
@@ -49,37 +52,52 @@ Where the original wins: if you use `zsh-autosuggestions` alone and only type al
 
 Measured with `scripts/bench.sh`; [docs/architecture.md](docs/architecture.md#benchmarks) says how.
 
-## Architecture
+## Install
 
-```
-ZLE keystroke -> zsh glue (hook, accept keys) -> blood_zsh.so (thin C shim) -> Blood staticlib (pure core)
-                                                       |                          |
-                                             zsh API: BUFFER, history,       suggestion + highlight
-                                             POSTDISPLAY, region_highlight   computation only
-```
+You need:
 
-Details: [docs/architecture.md](docs/architecture.md). Agent rules: [AGENTS.md](AGENTS.md).
+- a Mac with Apple silicon
+- the zsh that comes with macOS, `/bin/zsh`, in version 5.9. Homebrew's zsh does not work, because the module fits only this one. Tested on macOS 15 and 27.
+- Apple's command line tools: `xcode-select --install`
 
-## Quickstart
+There are no ready-made downloads yet, so build it. The first time, this downloads the Blood compiler (130 MB) and zsh's source into `.cache/` in the clone, and takes about a minute:
 
 ```sh
-# Blood 0.0.23 (macOS arm64) on PATH, e.g. ~/.local/bin/blood
-scripts/check.sh
-scripts/test.sh
-scripts/conformance.sh      # compares the highlighter with the original (downloads it once)
+git clone https://github.com/snirsh/blood-zsh.git ~/.blood-zsh
+~/.blood-zsh/scripts/build.sh
 ```
 
-To try the module in a throwaway shell, build it and source the glue:
+To try it without changing anything, start a shell without your settings:
 
 ```sh
-scripts/build.sh
-zsh -f                      # then, inside it:
-source zsh/blood-zsh.zsh    # type something; `blood-zsh-unload` stops it
+/bin/zsh -f
 ```
+
+and load the module in it:
+
+```sh
+source ~/.blood-zsh/zsh/blood-zsh.zsh
+```
+
+Now type something. This shell has no history yet, so run a command or two to get suggestions. `exit` brings you back.
+
+To keep it, remove the two original plugins from your `~/.zshrc`, and put this line at its end:
+
+```sh
+source ~/.blood-zsh/zsh/blood-zsh.zsh
+```
+
+Leave the clone where it is, because the module is loaded from there. Plugin managers are not supported yet, as the module has to be built first.
+
+**Update:** `git -C ~/.blood-zsh pull && ~/.blood-zsh/scripts/build.sh`, then open a new shell.
+
+**Stop** in the current shell: `blood-zsh-unload`.
+
+**Uninstall:** remove the line from `~/.zshrc`, then delete `~/.blood-zsh`. The Blood compiler also leaves a cache in `~/.cache/blood`.
 
 ## Autosuggestions
 
-As you type, the rest of the newest history entry that starts with your line appears in grey. The keys are those of `zsh-autosuggestions`: at the end of the line, right arrow or `^E` accepts it all, and a forward-word key (`Alt-f`) accepts one word. Load one of the two plugins, not both.
+As you type, the rest of the newest history entry that starts with your line appears in grey. The keys are those of `zsh-autosuggestions`: at the end of the line, right arrow or `^E` accepts it all, and a forward-word key (`Alt-f`) accepts one word. Do not load the original as well.
 
 The widgets keep their names, so existing `bindkey` lines work: `autosuggest-accept`, `autosuggest-execute`, `autosuggest-clear`, `autosuggest-fetch`, `autosuggest-enable`, `autosuggest-disable` and `autosuggest-toggle`. So do these settings:
 
@@ -99,7 +117,7 @@ Differences from `zsh-autosuggestions` v0.7.1:
 
 ## Syntax highlighting
 
-The line is coloured as you type, with the rules and default colours of the original's `main` highlighter: commands by whether they exist, builtins, functions and aliases, strings, paths, options, redirections, and the insides of substitutions. On all 270 of the original's own test cases it gives the same regions in the same order. Load one of the two plugins, not both.
+The line is coloured as you type, with the rules and default colours of the original's `main` highlighter: commands by whether they exist, builtins, functions and aliases, strings, paths, options, redirections, and the insides of substitutions. On all 270 of the original's own test cases, three of them adapted, it gives the same regions in the same order. Do not load the original as well.
 
 These settings keep their names:
 
@@ -112,22 +130,30 @@ Plugins that call the original's function `_zsh_highlight`, such as `zsh-history
 Differences from `zsh-syntax-highlighting` 0.8.0:
 
 - Only its default highlighter, `main`, exists. `ZSH_HIGHLIGHT_HIGHLIGHTERS` is ignored: `brackets`, `pattern`, `regexp`, `cursor`, `root` and `line` are not ported.
-- The default colours are not written to `ZSH_HIGHLIGHT_STYLES`, so the array holds only your own settings.
+- The default colours are not written to `ZSH_HIGHLIGHT_STYLES`, so the array holds only your own settings. To turn a style off, set it to `none` instead of removing it.
 - Your `zsh_directory_name` function is never called: `~[name]` is not looked up while you type.
-- Text that would keep zsh's own parser busy for minutes or crash it, such as thousands of nested brackets, gets no colours. Nor does a line that grows without end, such as aliases that each stand for two others. The original hangs or crashes there.
+- Text that would keep zsh's own parser busy for minutes or crash it, such as thousands of nested brackets, gets no colours. Nor does a line that grows without end, such as aliases that each stand for two others. The original can hang or crash on such text, but still colours some of it.
 - In a very long buffer, only the 100 rows above the cursor and below it (or a screen, if that is more) have entries in `region_highlight`.
 - A buffer of more than about 45 KB gets no colours if it has a `$(...)` or the like: zsh's parser could overflow its stack on such a text. The original takes many seconds there.
 - A few rare mistakes of the original are not copied; [docs/architecture.md](docs/architecture.md#syntax-highlighting) lists them.
 
-The parts taken from the original plugins are listed with their licences in [NOTICE](NOTICE).
+## How it works
 
-Pinned versions live in [`toolchain/versions.env`](toolchain/versions.env).
+```
+key -> ZLE -> zsh/glue.zsh (hooks, widgets) -> build/blood_zsh.so: C shim -> Blood core
+                                                    |                          |
+                                        zsh's buffer, history,       what to suggest and
+                                        tables and display           what to colour
+```
 
-## Milestone status
+The module reads what you type and your history, and writes only what you see. It never runs anything on the line, starts no processes and has no network code. [docs/architecture.md](docs/architecture.md) has the details.
 
-| Milestone | Status |
-| --- | --- |
-| M1 Scaffold: agent-first repo, pins, scripts, CI skeleton | done |
-| M2 Minimal `zmodload` module reading/writing the ZLE buffer | done |
-| M3 Autosuggestions + PTY tests | done |
-| M4 Syntax highlighting + PTY tests + benchmarks vs pure zsh | done |
+## Contributing
+
+[CONTRIBUTING.md](CONTRIBUTING.md) says how to build, test and send changes. Please report security problems privately, as [SECURITY.md](SECURITY.md) describes.
+
+## Licence
+
+[MIT](LICENSE). The parts that come from the original plugins and from Blood, and the typeface in the graphs, keep their own licences: [NOTICE](NOTICE).
+
+This is an independent project. It is not affiliated with or endorsed by the authors of zsh, the original plugins or Blood.

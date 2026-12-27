@@ -1,11 +1,13 @@
 #!/bin/sh
-# scripts/test.sh: unit, FFI contract, PTY integration, security and edge tests.
+# scripts/test.sh [TEST...]: unit, FFI contract, PTY integration, security and edge tests. With names,
+# only those of the PTY tests.
 set -eu
 # shellcheck source=scripts/lib.sh
 . "$(dirname -- "$0")/lib.sh"
 cd "$ROOT"
 
 need_tool python3
+use_pins
 info "build"
 scripts/build.sh
 mkdir -p build/fault
@@ -23,6 +25,6 @@ clang -Wall -Wextra -Werror -arch arm64 -Iinclude -c tests/fault/trapping_blood.
   -o build/fault/trapping_blood.o
 link_module build/fault/trapping_blood.o build/fault/blood_zsh.so
 # Each test makes its own HOME and ZDOTDIR, so none can reach the user's files.
-ZSH_BIN="$ZSH_BIN" tests/pty/zle_test.py
+ZSH_BIN="$ZSH_BIN" tests/pty/zle_test.py "$@"
 
 echo "test: OK"

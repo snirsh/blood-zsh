@@ -6,8 +6,8 @@ set -eu
 cd "$ROOT"
 
 info "toolchain pins"
-for t in blood clang shellcheck git awk python3; do need_tool "$t"; done
-check_pins
+for t in clang shellcheck git awk python3; do need_tool "$t"; done
+use_pins
 printf 'blood %s, zsh %s (%s)\n' "$BLOOD_VERSION" "$ZSH_VERSION" "$ZSH_BIN"
 
 info "shellcheck scripts"
@@ -23,7 +23,7 @@ if grep -nE '^ *([^# ].*)?\[\[.* (=|==|!=) [^]&|]*\$' zsh/*.zsh; then
     exit 1
 fi
 python3 -c 'import ast, sys
-for name in sys.argv[1:]: ast.parse(open(name).read(), name)' tests/pty/*.py tests/conformance/*.py bench/*.py
+for name in sys.argv[1:]: ast.parse(open(name).read(), name)' tests/pty/*.py tests/conformance/*.py bench/*.py bench/charts/*.py
 
 info "Blood"
 blood check

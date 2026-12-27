@@ -1,7 +1,8 @@
-The openmono-kinky-*.woff files in this folder are subsets of OpenMono 1.001,
-made by subset_font.py from the files that the Blood repository ships for its
-site (no ligatures, every character one cell wide). OpenMono is Anomaly's typeface, built on Iosevka by
-Renzhi Li (Belleve Invis). The font declares no Reserved Font Name.
+The openmono-kinky-*.woff files in this folder are subsets of OpenMono Kinky
+1.002 (https://github.com/anomalyco/openmono), made by subset_font.py from
+OpenMonoKinky-Regular.ttf and OpenMonoKinky-Bold.ttf. OpenMono is Anomaly's
+typeface, built on Iosevka by Renzhi Li (Belleve Invis). The font declares no
+Reserved Font Name.
 
 Copyright (c) 2015-2026, Renzhi Li (aka. Belleve Invis, belleve@typeof.net)
 Copyright (c) 2025, Ahmed Hatem (https://github.com/ahatem).

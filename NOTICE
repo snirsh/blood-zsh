@@ -60,3 +60,9 @@ OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 The graphs in docs/assets/ contain two subsets of the typeface OpenMono (bench/charts/*.woff), which is licensed under the
 SIL Open Font License 1.1: bench/charts/OpenMono-OFL.txt.
+
+----
+
+The worn stamp, the gradient of the bars and the colours in bench/charts/ and docs/assets/ come from Blood
+(https://github.com/anomalyco/blood), Copyright (c) 2026 Anomaly, which is distributed under the same licence text (MIT) as
+zsh-autosuggestions above.

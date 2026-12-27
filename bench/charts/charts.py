@@ -65,7 +65,8 @@ def read(source):
         return {"case": name, "entries": sizes, "blood": times("blood-zsh"), "zsh": times("zsh-autosuggestions")}
 
     return {
-        "setup": f"{results['machine']}, macOS {results['macos']}, zsh {results['zsh']}. "
+        "machine": f"{results['machine']}, macOS {results['macos']}, zsh {results['zsh']}.",
+        "typed": "10,000 history entries. "
                  f"{cells['blood-zsh', 10_000]['idle']['n']:,} keys, 40 commands typed key by key.",
         "keystroke": [
             row("every key", "every", BOTH, headline="together, over all keys"),
@@ -243,7 +244,7 @@ def keystroke(data, theme, width):
     y = bottom + 46
     y = s.prose(y, "until zsh is ready for the next key. bar: median (p50). line: 95th percentile (p95). shorter is better. "
                    "blood-zsh always suggests and highlights, also where one original is alone.", small)
-    y = s.prose(y + 20, data["setup"], small)
+    y = s.prose(y + 20, f"{data['machine']} {data['typed']}", small)
     return s.svg(y + 22, "Latency per keystroke", describe_keystroke(data))
 
 
@@ -346,7 +347,7 @@ def history(data, theme, width):
         y = max(panel(s, case, pad + i * (each + gap), pad + i * (each + gap) + each, y, low, high, small)
                 for i, case in enumerate(cases)) + 40
     y = s.prose(y, "median (p50) in ms. log scale: each line is 10× the one below. hatched: blood-zsh is faster.", small)
-    y = s.prose(y + 20, data["setup"], small)
+    y = s.prose(y + 20, data["machine"], small)
     return s.svg(y + 22, "Suggestion latency by history size", describe_history(data))
 
 
@@ -384,7 +385,7 @@ def main(source, readme, target):
     before, rest = readme.read_text().split(start)
     readme.write_text(before + start + "\n".join([
         picture("keystroke", describe_keystroke(data)), picture("history", describe_history(data)),
-        "<details>\n<summary>The numbers</summary>\n", *table, "", data["setup"], "\n</details>\n"]) + end + rest.split(end)[1])
+        "<details>\n<summary>The numbers</summary>\n", *table, "", f"{data['machine']} {data['typed']}", "\n</details>\n"]) + end + rest.split(end)[1])
 
 
 if __name__ == "__main__":

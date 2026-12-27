@@ -1,0 +1,32 @@
+name: Bug report
+description: Wrong colours or suggestions, a broken key, an error message, slowness
+body:
+  - type: markdown
+    attributes:
+      value: If typed text runs or crashes the shell, please do not use this form. Report it privately, as SECURITY.md describes.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happens, and what did you expect?
+      description: If the original plugins behave differently, say how.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Start from a shell without your settings if you can. If it only happens with them, tell us which line of your .zshrc it takes.
+      value: |
+        1. `zsh -f`
+        2. `source zsh/blood-zsh.zsh`
+        3. Type
+    validations:
+      required: true
+  - type: textarea
+    id: versions
+    attributes:
+      label: Versions
+      description: The output of `git rev-parse --short HEAD; echo $ZSH_PATCHLEVEL; sw_vers; uname -m`, run in your clone of blood-zsh
+      render: text
+    validations:
+      required: true

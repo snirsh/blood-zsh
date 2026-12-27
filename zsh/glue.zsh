@@ -9,8 +9,15 @@
 # pattern, and that line of the function stays wrong until the shell ends. scripts/check.sh looks for [[ ]].
 () {
   emulate -L zsh
+  zmodload -e blood_zsh || [[ -e $1/blood_zsh.so ]] || {
+    print -ru2 -- "blood-zsh: $1/blood_zsh.so is missing. Run ${1:h}/scripts/build.sh"
+    return 1
+  }
   (( ${module_path[(Ie)$1]} )) || module_path+=("$1")
-  zmodload zsh/zle blood_zsh
+  zmodload zsh/zle blood_zsh || {
+    print -ru2 -- "blood-zsh: cannot load into this zsh $ZSH_VERSION. It works only in macOS's own /bin/zsh."
+    return 1
+  }
 } "${${(%):-%x}:A:h:h}/build" || return
 
 # Settings the user has not made yet. The other ones, unset by default, are
@@ -408,6 +415,15 @@ _blood-zsh-stop() {
   zmodload -u blood_zsh
 }
 
+# Hides the suggestion if a widget that moves through the history is about to draw the line itself.
+_blood-zsh-hide-for-history() {
+  emulate -L zsh
+  if (( ${ZSH_AUTOSUGGEST_CLEAR_WIDGETS[(Ie)$WIDGET]} )); then
+    _blood-zsh-show ''
+    _blood-zsh-drop blood-zsh-suggestion
+  fi
+}
+
 () {
   emulate -L zsh
   # `emulate -c` makes the function keep zsh's own options whatever its caller sets.
@@ -421,9 +437,11 @@ _blood-zsh-stop() {
     _blood-zsh-write-wrapper $name
   done
   add-zsh-hook precmd _blood-zsh-bind
-  # Plugins such as zsh-history-substring-search call this before they redraw the line themselves, and
-  # some bring a stand-in if there is none.
+  # Plugins such as zsh-history-substring-search call _zsh_highlight before they redraw the line
+  # themselves, and some bring a stand-in if there is none.
   [[ ${functions[_zsh_highlight]-} == *_blood-zsh-highlight* ]] ||
     typeset -g _blood_zsh_stand_in=${functions[_zsh_highlight]-}
-  _zsh_highlight() { _blood-zsh-highlight }
+  _zsh_highlight() { _blood-zsh-hide-for-history; _blood-zsh-highlight }
+  # A plugin manager may load this file while a prompt already waits.
+  ! zle || _blood-zsh-bind
 }

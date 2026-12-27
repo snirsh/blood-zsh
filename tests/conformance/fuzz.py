@@ -24,6 +24,7 @@ import itertools
 import pathlib
 import random
 import re
+import shlex
 import shutil
 import statistics
 import sys
@@ -125,7 +126,7 @@ class Side:
 
     def start(self):
         self.shell = live.LiveShell(self.impl, self.plugins, self.tmp, self.env, may_exec=False)
-        self.shell.command(f"source {live.HERE / 'world.zsh'}")
+        self.shell.command(f"source {shlex.quote(str(live.HERE / 'world.zsh'))}")
         if self.before:
             self.shell.enter(self.before)
 
