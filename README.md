@@ -7,7 +7,7 @@ Suggestions from your history and colours for your command line, as you type. Th
   <img src="docs/assets/demo-light.svg" width="600" alt="Four command lines. Commands are green, strings and keywords yellow, existing files underlined. The unknown command gti is red. After git com, the rest of an earlier git commit command follows in grey.">
 </picture>
 
-The two originals are written in zsh and run as shell code on every key. Here the work is done by compiled code inside of the shell's own process, which makes it faster. The colours and keys are the same, and most settings work unchanged.
+The two originals are written in zsh and run as shell code on every key. Here the work is done by compiled code inside the shell's own process, which makes it faster. The colours and keys are the same, and most settings work unchanged.
 
 ## Speed
 

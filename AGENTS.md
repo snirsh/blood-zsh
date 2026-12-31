@@ -43,7 +43,7 @@ scripts/bench.sh   # p50/p95/p99 keystroke latency vs pure-zsh plugins on fixed 
 
 ## Commits
 
-- In the maintainer's own checkout, commit with: `git -c core.hooksPath=/dev/null -c user.name='Snir Sharristh' -c user.email='19727433+snirsh@users.noreply.github.com' commit --no-gpg-sign -m "..."`. Everybody else commits under their own name.
+- The maintainer commits with the GitHub noreply email (`19727433+snirsh@users.noreply.github.com`) and adds no Co-authored-by trailers. Everybody else commits under their own name.
 - No `Co-authored-by` or AI trailers. Verify with `git log --format=%B`.
 - Only the maintainer changes the repository's visibility or settings.
 
